@@ -82,6 +82,7 @@ $("signOut").onclick = signOut;
 async function boot() {
   if (!C.token()) { showAuth(); return; }
   try { await C.load(); } catch (e) { C.signOut(); showAuth(e.message); return; }
+  try { await C.loadCatalogue(); } catch (e) { toast("Could not load the service packages: " + e.message); }
   const rec = C.me();
   if (!rec) { C.signOut(); showAuth("That account is not set up yet."); return; }
   S.profile = rec;
@@ -112,6 +113,7 @@ const TABS = [
   ["sf",     "Salesforce",   "all"],
   ["prima",  "Prima",        "admin"],
   ["reports","Reports",      "admin"],
+  ["pkgs",   "Packages",     "admin"],
   ["setup",  "Setup",        "admin"],
   ["users",  "Users",        "admin"]
 ];
@@ -139,7 +141,7 @@ function route() {                     // explicit action: always redraw
   if (view !== "a" && view !== "new" && !tabs().some(t => t[0] === view)) view = "dash";
   const active = (view === "a" || view === "new") ? "dash" : view;
   $("nav").innerHTML = tabs().map(([k, l]) => `<button data-nav="${k}" class="${k === active ? "on" : ""}">${l}</button>`).join("");
-  const fn = { dash: vDash, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima,
+  const fn = { dash: vDash, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs,
                reports: vReports, setup: vSetup, users: vUsers, a: () => vAssignment(id), new: vNew }[view];
   $("app").innerHTML = fn ? fn() : vDash();
   window.scrollTo(0, 0);
@@ -661,6 +663,158 @@ function vSetup() {
   <p class="note">Packages and their steps live in <code>tracks.js</code>. Edit that file to change the delivery process.</p>`;
 }
 
+
+/* ===================== Packages (admin) ===================== */
+const CAT = () => C.catalogue() || { packages: [], phases: [], tasks: [], meetings: [] };
+let pkSel = "", pkTab = "phases";
+
+function pkReconcile(p) {
+  const t = CAT().tasks.filter(x => x.package_id === p.id);
+  const th = Math.round(t.reduce((s, x) => s + (+x.hours || 0), 0) * 100) / 100;
+  const zh = +p.zifo_hours || 0;
+  const perWeek = p.weeks ? Math.round(zh / p.weeks * 100) / 100 : 0;
+  return { th, zh, diff: Math.round((zh - th) * 100) / 100, perWeek,
+           cap: +p.max_hours_per_week || 4, tasks: t.length };
+}
+
+function vPkgs() {
+  const cat = CAT();
+  if (!cat.packages.length) return `<h1>Service packages</h1>
+    <div class="card">Nothing loaded yet. If this is a new database, run the seed script from the setup manual.</div>`;
+  const list = cat.packages;
+  if (!pkSel || !list.some(p => p.id === pkSel)) pkSel = list[0].id;
+  const p = list.find(x => x.id === pkSel);
+  const rc = pkReconcile(p);
+
+  const side = list.map(x => {
+    const r = pkReconcile(x);
+    const bad = Math.abs(r.diff) > 0.02 || r.perWeek > r.cap;
+    return `<button class="arow" data-pk="${esc(x.id)}" style="${x.id === pkSel ? "background:var(--head)" : ""}">
+      <div><div class="client" style="font-size:13.5px">${esc(x.name || x.id)}</div>
+        <div class="meta">${esc(x.id)} · ${x.weeks} wk · ${M.h(x.zifo_hours) || 0} h${x.is_addon ? " · add-on" : ""}</div></div>
+      <div>${bad ? pill("warn", "check") : pill("ok", "ok")}</div></button>`;
+  }).join("");
+
+  const F = (label, id, val, w = "100%", type = "text") =>
+    `<label class="f">${label}<input type="${type}" data-pkf="${id}" value="${esc(val ?? "")}" style="width:${w}"></label>`;
+
+  const detail = `<div class="card">
+    <div class="fgrid">
+      ${F("Package name", "name", p.name, "100%")}
+      ${F("Duration", "duration", p.duration)}
+      ${F("Weeks", "weeks", p.weeks, "90px", "number")}
+      ${F("Benchling hours", "benchling_hours", p.benchling_hours, "110px", "number")}
+      ${F("Zifo hours", "zifo_hours", p.zifo_hours, "110px", "number")}
+      ${F("Max hours per week", "max_hours_per_week", p.max_hours_per_week, "110px", "number")}
+      <label class="f">Weekly TMI<select data-pkf="weekly_tmi">
+        <option value="false"${p.weekly_tmi ? "" : " selected"}>No</option>
+        <option value="true"${p.weekly_tmi ? " selected" : ""}>Yes</option></select></label>
+      <label class="f">Tenants<select data-pkf="tenants">
+        ${["Single", "Test + Prod", "Dev + Test + Prod"].map(t =>
+          `<option${p.tenants === t ? " selected" : ""}>${t}</option>`).join("")}</select></label>
+      ${F("Modules", "modules", p.modules, "100%")}
+    </div>
+    <p style="margin:13px 0 0;display:flex;gap:9px;flex-wrap:wrap">
+      <button class="btn" data-act="pkDup">Duplicate package</button>
+      <button class="btn" data-act="pkDel" style="color:var(--bad)">Delete package</button></p>
+  </div>`;
+
+  const phases = cat.phases.filter(x => x.package_id === pkSel);
+  const phTable = `<div class="scroll"><table><thead><tr>
+    <th style="width:48px">#</th><th>Phase name</th><th class="n">Start week</th><th>Anchor</th>
+    <th>Client meeting</th><th class="n">Tasks</th><th class="n">Hours</th><th></th></tr></thead><tbody>
+    ${phases.map(ph => {
+      const t = cat.tasks.filter(x => x.package_id === pkSel && x.phase_name === ph.name);
+      const h = Math.round(t.reduce((s, x) => s + (+x.hours || 0), 0) * 100) / 100;
+      return `<tr>
+        <td><input class="n" data-ph="${ph.id}" data-f="ord" value="${esc(ph.ord)}" style="width:42px"></td>
+        <td><input data-ph="${ph.id}" data-f="name" value="${esc(ph.name)}" style="width:100%;min-width:220px"></td>
+        <td class="n"><input class="n" data-ph="${ph.id}" data-f="start_week" value="${esc(ph.start_week)}" style="width:62px;text-align:right"></td>
+        <td><select data-ph="${ph.id}" data-f="anchor">${["Assignment start","Project start","Kickoff","Go-live","Project end"]
+          .map(a => `<option${ph.anchor === a ? " selected" : ""}>${a}</option>`).join("")}</select></td>
+        <td><select data-ph="${ph.id}" data-f="is_meeting">
+          <option value="false"${ph.is_meeting ? "" : " selected"}>No</option>
+          <option value="true"${ph.is_meeting ? " selected" : ""}>Yes</option></select></td>
+        <td class="n num">${t.length}</td><td class="n num">${M.h(h) || 0}</td>
+        <td><button class="btn sm" data-act="phDel" data-id="${ph.id}">Remove</button></td></tr>`;
+    }).join("") || `<tr><td colspan="8" class="muted">No phases yet.</td></tr>`}
+  </tbody></table></div>
+  <p style="margin:12px 0 0"><button class="btn" data-act="phAdd">+ Add phase</button></p>`;
+
+  const tasks = cat.tasks.filter(x => x.package_id === pkSel);
+  const phNames = [...new Set(phases.map(x => x.name))];
+  const tkTable = `<div class="scroll"><table><thead><tr>
+    <th>Phase</th><th>Task</th><th>Owner</th><th class="n">Hours</th><th class="n">Day</th>
+    <th>Billable</th><th>Gated</th><th>Allocation</th><th>Email</th><th></th></tr></thead><tbody>
+    ${tasks.map(t => `<tr>
+      <td><select data-tk="${t.id}" data-f="phase_name" style="min-width:150px">
+        ${phNames.map(nm => `<option${t.phase_name === nm ? " selected" : ""}>${esc(nm)}</option>`).join("")}
+        ${phNames.includes(t.phase_name) ? "" : `<option selected>${esc(t.phase_name)}</option>`}</select></td>
+      <td><input data-tk="${t.id}" data-f="name" value="${esc(t.name)}" style="width:100%;min-width:230px"></td>
+      <td><select data-tk="${t.id}" data-f="owner">${["Zifo","Client","Benchling","Shared"]
+        .map(o => `<option${t.owner === o ? " selected" : ""}>${o}</option>`).join("")}</select></td>
+      <td class="n"><input class="n" data-tk="${t.id}" data-f="hours" value="${esc(t.hours)}" style="width:62px;text-align:right"></td>
+      <td class="n"><input class="n" data-tk="${t.id}" data-f="day_offset" value="${esc(t.day_offset)}" style="width:54px;text-align:right"></td>
+      ${["billable","gated","in_allocation"].map(f => `<td><select data-tk="${t.id}" data-f="${f}">
+        <option value="false"${t[f] ? "" : " selected"}>No</option>
+        <option value="true"${t[f] ? " selected" : ""}>Yes</option></select></td>`).join("")}
+      <td><input data-tk="${t.id}" data-f="email_template" value="${esc(t.email_template || "")}" style="width:120px"></td>
+      <td><button class="btn sm" data-act="tkDel" data-id="${t.id}">Remove</button></td></tr>`).join("")
+      || `<tr><td colspan="10" class="muted">No tasks yet.</td></tr>`}
+  </tbody></table></div>
+  <p style="margin:12px 0 0"><button class="btn" data-act="tkAdd">+ Add task</button></p>`;
+
+  const meets = cat.meetings.filter(x => x.package_id === pkSel);
+  const mtTable = `<div class="scroll"><table><thead><tr>
+    <th>Meeting</th><th>Phase</th><th class="n">Hours</th><th class="n">Week</th>
+    <th>Time (IST)</th><th>Attendees</th><th></th></tr></thead><tbody>
+    ${meets.map(m => `<tr>
+      <td><input data-mt="${m.id}" data-f="name" value="${esc(m.name)}" style="width:100%;min-width:200px"></td>
+      <td><select data-mt="${m.id}" data-f="phase_name" style="min-width:150px">
+        ${phNames.map(nm => `<option${m.phase_name === nm ? " selected" : ""}>${esc(nm)}</option>`).join("")}
+        ${phNames.includes(m.phase_name) ? "" : `<option selected>${esc(m.phase_name)}</option>`}</select></td>
+      <td class="n"><input class="n" data-mt="${m.id}" data-f="hours" value="${esc(m.hours)}" style="width:58px;text-align:right"></td>
+      <td class="n"><input class="n" data-mt="${m.id}" data-f="week" value="${esc(m.week)}" style="width:54px;text-align:right"></td>
+      <td><input data-mt="${m.id}" data-f="default_time_ist" value="${esc(m.default_time_ist)}" style="width:76px"></td>
+      <td><input data-mt="${m.id}" data-f="attendees" value="${esc(m.attendees)}" style="width:100%;min-width:160px"></td>
+      <td><button class="btn sm" data-act="mtDel" data-id="${m.id}">Remove</button></td></tr>`).join("")
+      || `<tr><td colspan="7" class="muted">No meetings yet.</td></tr>`}
+  </tbody></table></div>
+  <p style="margin:12px 0 0"><button class="btn" data-act="mtAdd">+ Add meeting</button></p>`;
+
+  const body = { details: detail, phases: phTable, tasks: tkTable, meetings: mtTable }[pkTab] || phTable;
+
+  return `<h1>Service packages</h1>
+  <p class="lede">The whole catalogue, editable here. Changes apply to assignments created from now on; existing assignments keep the schedule they were created with.</p>
+
+  <div class="grid g4">
+    <div class="card stat ${Math.abs(rc.diff) > 0.02 ? "bad" : "good"}"><b>${M.h(rc.th) || 0} h</b>
+      <span>task hours of ${M.h(rc.zh) || 0} planned${Math.abs(rc.diff) > 0.02 ? ` · ${rc.diff > 0 ? "short by" : "over by"} ${M.h(Math.abs(rc.diff))}` : " · reconciles"}</span></div>
+    <div class="card stat ${rc.perWeek > rc.cap ? "bad" : "good"}"><b>${rc.perWeek} h</b>
+      <span>per week over ${p.weeks} weeks · cap ${rc.cap}</span></div>
+    <div class="card stat accent"><b>${CAT().phases.filter(x => x.package_id === pkSel).length}</b><span>phases</span></div>
+    <div class="card stat"><b>${rc.tasks}</b><span>tasks</span></div>
+  </div>
+  ${rc.perWeek > rc.cap ? `<div class="card" style="border-left:3px solid var(--warn);margin-top:14px">
+    <b>Over the weekly cap.</b> <span class="muted">At ${rc.cap} h a week this package needs
+    ${Math.ceil(rc.zh / rc.cap)} weeks, not ${p.weeks}. Raise the weeks, lower the hours, or raise the cap.</span></div>` : ""}
+
+  <div class="grid" style="grid-template-columns:300px 1fr;gap:18px;margin-top:18px;align-items:start">
+    <div>
+      <div class="card flush" style="max-height:640px;overflow:auto">${side}</div>
+      <p style="margin:12px 0 0"><button class="btn" data-act="pkAdd">+ New package</button></p>
+    </div>
+    <div>
+      <div class="controls" style="margin-bottom:14px">
+        ${["details","phases","tasks","meetings"].map(t =>
+          `<button class="btn${pkTab === t ? " pri" : ""}" data-pktab="${t}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("")}
+        <span class="muted" style="margin-left:auto;align-self:center">${esc(p.id)}</span>
+      </div>
+      ${body}
+    </div>
+  </div>`;
+}
+
 /* ===================== 9 · Users ===================== */
 function vUsers() {
   const list = Object.values(usersOf()).sort((a, b) =>
@@ -695,6 +849,82 @@ function vUsers() {
     <p style="margin:8px 0 0"><span class="role admin">Admin</span> everything, including Setup, Users, Team Metrics, Prima and Reports.</p>
     <p style="margin:6px 0 0"><span class="role">User</span> their own Dashboard and Allocation, plus BLL and Salesforce to view.</p>
     <p class="note">Forgotten passwords are reset by the person from the sign-in screen, not by you.</p></div>`;
+}
+
+
+/* ---------- catalogue editing ---------- */
+const NUMF = new Set(["weeks","benchling_hours","zifo_hours","max_hours_per_week",
+                      "ord","start_week","end_week","hours","day_offset","week"]);
+const BOOLF = new Set(["weekly_tmi","is_meeting","billable","gated","in_allocation"]);
+const catTimers = new Map();
+
+function catValue(field, raw) {
+  if (BOOLF.has(field)) return raw === "true";
+  if (NUMF.has(field)) { const v = +String(raw).replace(",", "."); return isNaN(v) ? 0 : v; }
+  return raw;
+}
+async function catEdit(el, d, now) {
+  const field = d.f || d.pkf;
+  const val = catValue(field, el.value);
+  const cat = C.catalogue();
+  let table, id, row;
+  if (d.pkf !== undefined) { table = "packages"; id = pkSel;
+    row = cat.packages.find(x => x.id === pkSel); }
+  else if (d.ph !== undefined) { table = "package_phases"; id = +d.ph;
+    row = cat.phases.find(x => x.id === id); }
+  else if (d.tk !== undefined) { table = "package_tasks"; id = +d.tk;
+    row = cat.tasks.find(x => x.id === id); }
+  else { table = "package_meetings"; id = +d.mt;
+    row = cat.meetings.find(x => x.id === id); }
+  if (!row) return;
+  const before = row[field];
+  row[field] = val;                                   // show it at once
+  const key = table + ":" + id + ":" + field;
+  const send = async () => {
+    try {
+      if (table === "packages") await C.savePackage(id, { [field]: val });
+      else if (table === "package_phases") await C.savePhase(id, { [field]: val });
+      else if (table === "package_tasks") await C.saveTask(id, { [field]: val });
+      else await C.saveMeeting(id, { [field]: val });
+      setSync();
+      if (NUMF.has(field) || field === "name" || field === "phase_name") route();
+    } catch (e) { row[field] = before; setSync("Not saved"); toast(e.message); route(); }
+  };
+  clearTimeout(catTimers.get(key)); setSync("Saving…");
+  if (now) { await send(); } else catTimers.set(key, setTimeout(send, 700));
+}
+
+async function catAdd(kind) {
+  const cat = C.catalogue();
+  const phs = cat.phases.filter(x => x.package_id === pkSel);
+  try {
+    if (kind === "phase") {
+      const r = await C.addPhase({ package_id: pkSel, ord: phs.length + 1, name: "New phase",
+        start_week: 0, anchor: "Project start", is_meeting: false });
+      cat.phases.push(r);
+    } else if (kind === "task") {
+      const r = await C.addTask({ package_id: pkSel, phase_name: (phs[0] || {}).name || "",
+        ord: cat.tasks.filter(x => x.package_id === pkSel).length + 1,
+        name: "New task", owner: "Zifo", hours: 0.25, day_offset: 0,
+        billable: true, gated: false, in_allocation: true });
+      cat.tasks.push(r);
+    } else {
+      const r = await C.addMeeting({ package_id: pkSel, name: "New meeting",
+        phase_name: (phs[0] || {}).name || "", hours: 1, week: 0,
+        attendees: "Client team + Zifo", default_time_ist: "09:00" });
+      cat.meetings.push(r);
+    }
+    route();
+  } catch (e) { toast(e.message); }
+}
+async function catRemove(kind, id) {
+  const cat = C.catalogue();
+  try {
+    if (kind === "phase") { await C.removePhase(id); cat.phases = cat.phases.filter(x => x.id !== id); }
+    else if (kind === "task") { await C.removeTask(id); cat.tasks = cat.tasks.filter(x => x.id !== id); }
+    else { await C.removeMeeting(id); cat.meetings = cat.meetings.filter(x => x.id !== id); }
+    route();
+  } catch (e) { toast(e.message); }
 }
 
 /* ===================== files ===================== */
@@ -761,6 +991,9 @@ $("app").addEventListener("input", e => {
     return;
   }
   if (!isAdmin()) return;
+  if (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined) {
+    catEdit(t, d); return;
+  }
   if (d.team !== undefined) { const c = cfg(), old = c.team[+d.team], nw = t.value.trim();
     if (!nw) return; c.team[+d.team] = nw;
     if (c.resIds && c.resIds[old] !== undefined && nw !== old) { c.resIds[nw] = c.resIds[old]; delete c.resIds[old]; }
@@ -795,6 +1028,9 @@ $("app").addEventListener("change", async e => {
     await C.patchAssignment(d.id, { access: a.access });
     toast(d.ac === "granted" ? (a.access.granted ? "Access granted — later steps unlocked" : "Access marked not granted") : "Saved");
     return route();
+  }
+  if (isAdmin() && (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined)) {
+    await catEdit(t, d, true); return;
   }
   if (d.uid && isAdmin()) {
     const u = usersOf()[d.uid]; if (!u) return;
@@ -841,6 +1077,10 @@ $("app").addEventListener("click", async e => {
     catch (err) { toast("Could not save: " + err.message); }
     return route();
   }
+  const sel = e.target.closest("[data-pk]");
+  if (sel) { pkSel = sel.dataset.pk; return route(); }
+  const ptab = e.target.closest("[data-pktab]");
+  if (ptab) { pkTab = ptab.dataset.pktab; return route(); }
   const b = e.target.closest("[data-act]"); if (!b) return;
   const act = b.dataset.act, a = engs()[b.dataset.id];
   if (act === "goDash") return go("#/dash");
@@ -874,6 +1114,54 @@ $("app").addEventListener("click", async e => {
   if (act === "rpCsv") { const s = buildReport(U.rpType)[0]; if (s) downloadCsv(`${U.rpType}_${U.from}_${U.to}.csv`, s[1]); return; }
 
   if (!isAdmin()) return;
+  if (act === "phAdd") return catAdd("phase");
+  if (act === "tkAdd") return catAdd("task");
+  if (act === "mtAdd") return catAdd("meeting");
+  if (act === "phDel") { if (confirm("Remove this phase? Its tasks stay and can be moved.")) catRemove("phase", +b.dataset.id); return; }
+  if (act === "tkDel") { if (confirm("Remove this task?")) catRemove("task", +b.dataset.id); return; }
+  if (act === "mtDel") { if (confirm("Remove this meeting?")) catRemove("meeting", +b.dataset.id); return; }
+  if (act === "pkAdd") {
+    const id = (prompt("Short ID for the new package, e.g. BFS-16-20") || "").trim().toUpperCase();
+    if (!id) return;
+    try { const r = await C.addPackage({ id, name: "New package", kind: "BFS", weeks: 13,
+            benchling_hours: 0, zifo_hours: 0, max_hours_per_week: 4, ord: 99 });
+      C.catalogue().packages.push(r); pkSel = id; pkTab = "details"; route(); toast("Package created"); }
+    catch (e) { toast(e.message); }
+    return;
+  }
+  if (act === "pkDup") {
+    const cat = C.catalogue(), src = cat.packages.find(x => x.id === pkSel);
+    const id = (prompt("ID for the copy", pkSel + "-COPY") || "").trim().toUpperCase();
+    if (!id || !src) return;
+    try {
+      const { id: _drop, ...rest } = src;
+      const r = await C.addPackage({ ...rest, id, name: src.name + " (copy)" });
+      cat.packages.push(r);
+      for (const ph of cat.phases.filter(x => x.package_id === pkSel)) {
+        const { id: _a, ...p } = ph; cat.phases.push(await C.addPhase({ ...p, package_id: id }));
+      }
+      for (const tk of cat.tasks.filter(x => x.package_id === pkSel)) {
+        const { id: _b, ...p } = tk; cat.tasks.push(await C.addTask({ ...p, package_id: id }));
+      }
+      for (const mt of cat.meetings.filter(x => x.package_id === pkSel)) {
+        const { id: _c, ...p } = mt; cat.meetings.push(await C.addMeeting({ ...p, package_id: id }));
+      }
+      pkSel = id; route(); toast("Copied with its phases, tasks and meetings");
+    } catch (e) { toast(e.message); }
+    return;
+  }
+  if (act === "pkDel") {
+    const cat = C.catalogue();
+    if (!confirm("Delete this package and all its phases, tasks and meetings? Assignments already created are not affected.")) return;
+    try { await C.removePackage(pkSel);
+      cat.packages = cat.packages.filter(x => x.id !== pkSel);
+      cat.phases = cat.phases.filter(x => x.package_id !== pkSel);
+      cat.tasks = cat.tasks.filter(x => x.package_id !== pkSel);
+      cat.meetings = cat.meetings.filter(x => x.package_id !== pkSel);
+      pkSel = ""; route(); toast("Deleted"); }
+    catch (e) { toast(e.message); }
+    return;
+  }
   if (act === "addTeam") { const c = cfg(); (c.team ??= []).push("New person"); await C.saveConfig(c); return route(); }
   if (act === "delTeam") { const c = cfg(); const n = c.team[+b.dataset.i];
     if (!confirm(`Remove ${n}? Their recorded hours stay.`)) return;
