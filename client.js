@@ -6,8 +6,12 @@
 // =====================================================================
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 
-const REST = SUPABASE_URL + "/rest/v1";
-const AUTH = SUPABASE_URL + "/auth/v1";
+// Supabase shows several addresses on its settings page. Accept any of them:
+// the bare project URL, the Data API endpoint ending /rest/v1, or either with
+// a trailing slash.
+const BASE = String(SUPABASE_URL).trim().replace(/\/+$/, "").replace(/\/(rest|auth)\/v1$/, "");
+const REST = BASE + "/rest/v1";
+const AUTH = BASE + "/auth/v1";
 let SESSION = null, PROFILE = null, cache = null, listeners = {};
 let pendingRows = new Map(), timer = null, busy = 0;
 
@@ -39,7 +43,7 @@ async function go(url, opt = {}, retried = false) {
   try { r = await fetch(url, opt); }
   catch (e) {
     throw new Error(
-      "Could not reach Supabase at " + SUPABASE_URL + "\n\n" +
+      "Could not reach Supabase at " + BASE + "\n\n" +
       "Check SUPABASE_URL in config.js, and that your network allows supabase.co.\n" +
       "Press F12 and read the Console for the exact reason."
     );
@@ -209,6 +213,50 @@ async function doFlush() {
     }
   } finally { busy--; }
 }
+
+
+/* ---------- the service package catalogue ---------- */
+export async function loadCatalogue() {
+  const [packages, phases, tasks, meetings] = await Promise.all([
+    sel("packages", "select=*&order=ord"),
+    sel("package_phases", "select=*&order=package_id,ord"),
+    sel("package_tasks", "select=*&order=package_id,ord"),
+    sel("package_meetings", "select=*&order=package_id,week")
+  ]);
+  cat = { packages, phases, tasks, meetings };
+  return cat;
+}
+let cat = null;
+export const catalogue = () => cat;
+
+const rowUpdate = (table, id, patch) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify(patch) });
+});
+const rowInsert = (table, row) => work(async () => {
+  const r = await go(`${REST}/${table}`, { method: "POST",
+    headers: head({ Prefer: "return=representation" }), body: JSON.stringify([row]) });
+  return Array.isArray(r) ? r[0] : r;
+});
+const rowDelete = (table, id) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
+});
+
+export const savePackage   = (id, patch) => rowUpdate("packages", id, patch);
+export const addPackage    = row => rowInsert("packages", row);
+export const removePackage = id => rowDelete("packages", id);
+
+export const savePhase   = (id, patch) => rowUpdate("package_phases", id, patch);
+export const addPhase    = row => rowInsert("package_phases", row);
+export const removePhase = id => rowDelete("package_phases", id);
+
+export const saveTask   = (id, patch) => rowUpdate("package_tasks", id, patch);
+export const addTask    = row => rowInsert("package_tasks", row);
+export const removeTask = id => rowDelete("package_tasks", id);
+
+export const saveMeeting   = (id, patch) => rowUpdate("package_meetings", id, patch);
+export const addMeeting    = row => rowInsert("package_meetings", row);
+export const removeMeeting = id => rowDelete("package_meetings", id);
 
 /* ---------- keep up with other people ---------- */
 export function watch(handlers) {
