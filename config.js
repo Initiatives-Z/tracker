@@ -1,14 +1,278 @@
 // =====================================================================
-//  config.js · the only file you edit after setup
+//  client.js · talks to Supabase directly from the browser
+//  No library and no server of ours. Every rule about who may read or
+//  write what lives in the database as a row level security policy,
+//  so nothing here can talk its way past them.
 // =====================================================================
-export const APP_NAME = "Tracker";
-export const ORG_LABEL = "Initiatives-Z";
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 
-// Project URL — no path, no trailing slash
-export const SUPABASE_URL = "https://qqqhtuersnjyehuvazjx.supabase.co";
+// Supabase shows several addresses on its settings page. Accept any of them:
+// the bare project URL, the Data API endpoint ending /rest/v1, or either with
+// a trailing slash.
+const BASE = String(SUPABASE_URL).trim().replace(/\/+$/, "").replace(/\/(rest|auth)\/v1$/, "");
+const REST = BASE + "/rest/v1";
+const AUTH = BASE + "/auth/v1";
+let SESSION = null, PROFILE = null, cache = null, listeners = {};
+let pendingRows = new Map(), timer = null, busy = 0;
 
-// The "anon public" key
-export const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InFxcWh0dWVyc25qeWVodXZhemp4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyNjcyNzksImV4cCI6MjExMTg0MzI3OX0.H8ptIQVMQwqiu7uCp-bsrvyBFz5rv_Ngjuki58NYh5s";
+export const me = () => PROFILE;
+export const db = () => cache;
+export const token = () => SESSION && SESSION.access_token;
+export const isBusy = () => busy > 0 || pendingRows.size > 0;
 
-export const WORKDAY_HOURS = 8;
-export const KICKOFF_IST = "09:00";
+function keep() { try { sessionStorage.setItem("tz_sb", JSON.stringify(SESSION)); } catch (e) {} }
+export function restore() {
+  try { const s = JSON.parse(sessionStorage.getItem("tz_sb") || "null"); if (s && s.access_token) { SESSION = s; return true; } }
+  catch (e) {}
+  return false;
+}
+export function signOut() {
+  if (SESSION) fetch(AUTH + "/logout", { method: "POST", headers: head() }).catch(() => {});
+  SESSION = null; PROFILE = null; cache = null;
+  try { sessionStorage.removeItem("tz_sb"); } catch (e) {}
+}
+const head = (extra = {}) => ({
+  "Content-Type": "application/json",
+  apikey: SUPABASE_ANON_KEY,
+  Authorization: "Bearer " + (token() || SUPABASE_ANON_KEY),
+  ...extra
+});
+
+async function go(url, opt = {}, retried = false) {
+  let r;
+  try { r = await fetch(url, opt); }
+  catch (e) {
+    throw new Error(
+      "Could not reach Supabase at " + BASE + "\n\n" +
+      "Check SUPABASE_URL in config.js, and that your network allows supabase.co.\n" +
+      "Press F12 and read the Console for the exact reason."
+    );
+  }
+  if (r.status === 401 && SESSION && SESSION.refresh_token && !retried) {
+    if (await refresh()) return go(url, { ...opt, headers: { ...opt.headers, Authorization: "Bearer " + token() } }, true);
+  }
+  const text = await r.text();
+  let j = null; try { j = text ? JSON.parse(text) : null; } catch (e) {}
+  if (!r.ok) {
+    const msg = (j && (j.message || j.error_description || j.error || j.msg || j.hint)) || ("Error " + r.status);
+    const e = new Error(friendly(msg, r.status)); e.status = r.status; throw e;
+  }
+  return j;
+}
+function friendly(msg, status) {
+  if (/invalid login credentials/i.test(msg)) return "Email or password is wrong.";
+  if (/already registered|already been registered/i.test(msg)) return "That email already has an account. Sign in instead.";
+  if (/password should be at least/i.test(msg)) return "Password must be at least 6 characters. Use 10 or more.";
+  if (/row-level security|violates row-level/i.test(msg)) return "You do not have permission for that.";
+  if (/hours_sane/i.test(msg)) return "Hours must be between 0 and 24.";
+  if (/duplicate key/i.test(msg)) return "That already exists.";
+  if (status === 401) return "Your session has expired. Sign in again.";
+  return msg;
+}
+async function refresh() {
+  try {
+    const r = await fetch(AUTH + "/token?grant_type=refresh_token", {
+      method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
+      body: JSON.stringify({ refresh_token: SESSION.refresh_token })
+    });
+    if (!r.ok) return false;
+    SESSION = await r.json(); keep(); return true;
+  } catch (e) { return false; }
+}
+
+/* ---------- accounts ---------- */
+export async function signUp(email, password, name) {
+  const r = await go(AUTH + "/signup", { method: "POST",
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
+    body: JSON.stringify({ email: String(email).trim(), password, data: { name: String(name || "").trim() } }) });
+  if (r && r.access_token) { SESSION = r; keep(); }
+  return r;
+}
+export async function signIn(email, password) {
+  const r = await go(AUTH + "/token?grant_type=password", { method: "POST",
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY },
+    body: JSON.stringify({ email: String(email).trim(), password }) });
+  SESSION = r; keep();
+  return r;
+}
+export const changeMyPassword = password =>
+  go(AUTH + "/user", { method: "PUT", headers: head(), body: JSON.stringify({ password }) });
+
+/* ---------- reading ---------- */
+const sel = (table, query = "select=*") => go(`${REST}/${table}?${query}`, { headers: head() });
+
+export async function load() {
+  const uid = SESSION && SESSION.user && SESSION.user.id;
+  const mine = await sel("profiles", `select=*&id=eq.${uid}`);
+  PROFILE = (mine && mine[0]) || null;
+  if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
+
+  const [cfgRows, asg, ent, profs] = await Promise.all([
+    sel("config", "select=v&k=eq.cfg"),
+    sel("assignments", "select=*"),
+    sel("entries", "select=*"),
+    sel("profiles", "select=*")
+  ]);
+  const engagements = {};
+  for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person };
+  const entries = {};
+  for (const e of ent) entries[e.id] = { date: e.entry_date, person: e.person, aid: e.aid, stepId: e.step_id,
+    task: e.task, est: e.est === null ? null : +e.est, act: e.act === null ? null : +e.act,
+    comment: e.comment, updatedAt: e.updated_at, updatedBy: e.updated_by };
+  const users = {};
+  for (const p of profs) users[p.id] = p;
+  cache = { cfg: (cfgRows[0] && cfgRows[0].v) || null, engagements, entries, users };
+  return cache;
+}
+
+/* ---------- writing: one row at a time ---------- */
+const work = fn => { busy++; return fn().finally(() => busy--); };
+const upsert = (table, rows) => go(`${REST}/${table}`, { method: "POST",
+  headers: head({ Prefer: "resolution=merge-duplicates,return=minimal" }), body: JSON.stringify(rows) });
+
+export const saveConfig = cfg => work(async () => {
+  await upsert("config", [{ k: "cfg", v: cfg }]); cache.cfg = cfg;
+});
+export const saveAssignment = a => work(async () => {
+  const { id, person, ...data } = a;
+  await upsert("assignments", [{ id, person: person || "", data: { ...data, id, person } }]);
+  cache.engagements[id] = a; return a;
+});
+export const patchAssignment = (id, patch) => work(async () => {
+  const cur = cache.engagements[id] || {};
+  const next = { ...cur, ...patch };
+  await go(`${REST}/assignments?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify({ data: next, person: next.person || "" }) });
+  cache.engagements[id] = next; return next;
+});
+export const deleteAssignment = id => work(async () => {
+  await go(`${REST}/assignments?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
+  delete cache.engagements[id];
+});
+export const updateProfile = (id, patch) => work(async () => {
+  await go(`${REST}/profiles?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify(patch) });
+  cache.users[id] = { ...(cache.users[id] || {}), ...patch };
+  return cache.users[id];
+});
+export const deleteProfile = id => work(async () => {
+  await go(`${REST}/profiles?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
+  delete cache.users[id];
+});
+
+const rowOf = e => ({ id: `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`,
+  entry_date: e.date, person: e.person, aid: e.aid, step_id: e.stepId || "_",
+  task: String(e.task || ""), est: e.est ?? null, act: e.act ?? null, comment: String(e.comment || "") });
+
+/* Hours are typed quickly, so they are batched for a moment then sent together. */
+export function queueEntry(e) {
+  const key = `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`;
+  const empty = !(+e.est) && !(+e.act) && !String(e.comment || "").trim();
+  if (empty) delete cache.entries[key]; else cache.entries[key] = { ...e };
+  pendingRows.set(key, { e, empty });
+  clearTimeout(timer);
+  listeners.saving && listeners.saving("Saving…");
+  timer = setTimeout(flush, 900);
+  return key;
+}
+let flushing = null;
+export function flush() {
+  // Two overlapping flushes can drop a row, so they are run one after another.
+  flushing = (flushing || Promise.resolve()).then(doFlush, doFlush);
+  return flushing;
+}
+async function doFlush() {
+  if (!pendingRows.size) return;
+  const batch = [...pendingRows.entries()]; pendingRows.clear();
+  busy++;
+  try {
+    const put = batch.filter(([, v]) => !v.empty).map(([, v]) => rowOf(v.e));
+    const del = batch.filter(([, v]) => v.empty).map(([k]) => k);
+    try {
+      if (put.length) await upsert("entries", put);
+      for (const id of del) await go(`${REST}/entries?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
+      listeners.saving && listeners.saving("");
+    } catch (err) {
+      // One bad row must not block the rest, so send them one at a time and
+      // only keep the ones that failed for a reason worth retrying.
+      let kept = 0, refused = 0, lastMsg = err.message;
+      for (const [k, v] of batch) {
+        try {
+          if (v.empty) await go(`${REST}/entries?id=eq.${encodeURIComponent(k)}`, { method: "DELETE", headers: head() });
+          else await upsert("entries", [rowOf(v.e)]);
+        } catch (e2) {
+          const permanent = e2.status === 400 || e2.status === 403 || e2.status === 409 || e2.status === 422;
+          lastMsg = e2.message;
+          if (permanent) { refused++; delete cache.entries[k]; }   // will never succeed; drop it
+          else { pendingRows.set(k, v); kept++; }
+        }
+      }
+      listeners.saving && listeners.saving(kept ? "Not saved" : "");
+      if (refused) listeners.error && listeners.error(lastMsg);
+      if (kept && !refused) listeners.error && listeners.error(lastMsg);
+    }
+  } finally { busy--; }
+}
+
+
+/* ---------- the service package catalogue ---------- */
+export async function loadCatalogue() {
+  const [packages, phases, tasks, meetings] = await Promise.all([
+    sel("packages", "select=*&order=ord"),
+    sel("package_phases", "select=*&order=package_id,ord"),
+    sel("package_tasks", "select=*&order=package_id,ord"),
+    sel("package_meetings", "select=*&order=package_id,week")
+  ]);
+  cat = { packages, phases, tasks, meetings };
+  return cat;
+}
+let cat = null;
+export const catalogue = () => cat;
+
+const rowUpdate = (table, id, patch) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify(patch) });
+});
+const rowInsert = (table, row) => work(async () => {
+  const r = await go(`${REST}/${table}`, { method: "POST",
+    headers: head({ Prefer: "return=representation" }), body: JSON.stringify([row]) });
+  return Array.isArray(r) ? r[0] : r;
+});
+const rowDelete = (table, id) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
+});
+
+export const savePackage   = (id, patch) => rowUpdate("packages", id, patch);
+export const addPackage    = row => rowInsert("packages", row);
+export const removePackage = id => rowDelete("packages", id);
+
+export const savePhase   = (id, patch) => rowUpdate("package_phases", id, patch);
+export const addPhase    = row => rowInsert("package_phases", row);
+export const removePhase = id => rowDelete("package_phases", id);
+
+export const saveTask   = (id, patch) => rowUpdate("package_tasks", id, patch);
+export const addTask    = row => rowInsert("package_tasks", row);
+export const removeTask = id => rowDelete("package_tasks", id);
+
+export const saveMeeting   = (id, patch) => rowUpdate("package_meetings", id, patch);
+export const addMeeting    = row => rowInsert("package_meetings", row);
+export const removeMeeting = id => rowDelete("package_meetings", id);
+
+/* ---------- keep up with other people ---------- */
+export function watch(handlers) {
+  listeners = handlers || {};
+  setInterval(async () => {
+    if (!token() || pendingRows.size || busy) return;
+    if (listeners.hold && listeners.hold()) return;
+    try {
+      const before = [Object.keys(cache?.entries || {}).length, Object.keys(cache?.engagements || {}).length,
+                      Object.keys(cache?.users || {}).length].join();
+      await load();
+      const after = [Object.keys(cache.entries).length, Object.keys(cache.engagements).length,
+                     Object.keys(cache.users).length].join();
+      if (before !== after) listeners.reload && listeners.reload();
+    } catch (e) {}
+  }, 15000);
+}
+window.addEventListener("beforeunload", e => { if (pendingRows.size) { flush(); e.preventDefault(); e.returnValue = ""; } });
+s
