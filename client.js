@@ -107,16 +107,30 @@ export async function load() {
   PROFILE = (mine && mine[0]) || null;
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
 
-  const [cfgRows, asg, ent, profs] = await Promise.all([
+  const [cfgRows, asg, ent, profs, meets, tens, adds] = await Promise.all([
     sel("config", "select=v&k=eq.cfg"),
     sel("assignments", "select=*"),
     sel("entries", "select=*"),
-    sel("profiles", "select=*")
+    sel("profiles", "select=*"),
+    sel("assignment_meetings", "select=*&order=assignment_id,ord"),
+    sel("assignment_tenants", "select=*&order=assignment_id,ord"),
+    sel("assignment_addons", "select=*")
   ]);
   const engagements = {};
-  for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person };
+  for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person,
+    ownerId: a.owner_id, support: a.support || [], packageId: a.package_id,
+    meetings: [], tenants: [], addons: [] };
+  const asDay0 = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
+  for (const m of meets) if (engagements[m.assignment_id])
+    engagements[m.assignment_id].meetings.push({ ...m, meet_date: asDay0(m.meet_date) || null });
+  for (const t of tens)  if (engagements[t.assignment_id]) engagements[t.assignment_id].tenants.push(t);
+  for (const x of adds)  if (engagements[x.assignment_id]) engagements[x.assignment_id].addons.push(x.addon_id);
+  // A date column can arrive as a string or a Date depending on the driver;
+  // everything downstream expects YYYY-MM-DD.
+  const asDay = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10)
+    : new Date(v).toISOString().slice(0, 10));
   const entries = {};
-  for (const e of ent) entries[e.id] = { date: e.entry_date, person: e.person, aid: e.aid, stepId: e.step_id,
+  for (const e of ent) entries[e.id] = { date: asDay(e.entry_date), person: e.person, aid: e.aid, stepId: e.step_id,
     task: e.task, est: e.est === null ? null : +e.est, act: e.act === null ? null : +e.act,
     comment: e.comment, updatedAt: e.updated_at, updatedBy: e.updated_by };
   const users = {};
@@ -134,9 +148,12 @@ export const saveConfig = cfg => work(async () => {
   await upsert("config", [{ k: "cfg", v: cfg }]); cache.cfg = cfg;
 });
 export const saveAssignment = a => work(async () => {
-  const { id, person, ...data } = a;
-  await upsert("assignments", [{ id, person: person || "", data: { ...data, id, person } }]);
-  cache.engagements[id] = a; return a;
+  const { id, person, meetings, tenants, addons, ownerId, packageId, ...data } = a;
+  await upsert("assignments", [{ id, person: person || "", package_id: packageId || null,
+    owner_id: ownerId || (SESSION && SESSION.user && SESSION.user.id) || null,
+    support: a.support || [], data: { ...data, id, person } }]);
+  cache.engagements[id] = { ...a, meetings: meetings || [], tenants: tenants || [], addons: addons || [] };
+  return cache.engagements[id];
 });
 export const patchAssignment = (id, patch) => work(async () => {
   const cur = cache.engagements[id] || {};
@@ -214,6 +231,49 @@ async function doFlush() {
   } finally { busy--; }
 }
 
+
+/* ---------- meetings, tenants and add-ons on an assignment ---------- */
+const childAdd = (table, row, key, arr) => work(async () => {
+  const r = await go(`${REST}/${table}`, { method: "POST",
+    headers: head({ Prefer: "return=representation" }), body: JSON.stringify([row]) });
+  const made = Array.isArray(r) ? r[0] : r;
+  const a = cache.engagements[row.assignment_id];
+  if (a) (a[arr] ??= []).push(made);
+  return made;
+});
+const childSave = (table, id, patch, arr) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${id}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify(patch) });
+  for (const a of Object.values(cache.engagements)) {
+    const row = (a[arr] || []).find(x => x.id === id);
+    if (row) Object.assign(row, patch);
+  }
+});
+const childDrop = (table, id, arr) => work(async () => {
+  await go(`${REST}/${table}?id=eq.${id}`, { method: "DELETE", headers: head() });
+  for (const a of Object.values(cache.engagements))
+    if (a[arr]) a[arr] = a[arr].filter(x => x.id !== id);
+});
+
+export const addMeetingRow  = row => childAdd("assignment_meetings", row, "id", "meetings");
+export const saveMeetingRow = (id, p) => childSave("assignment_meetings", id, p, "meetings");
+export const dropMeetingRow = id => childDrop("assignment_meetings", id, "meetings");
+
+export const addTenant  = row => childAdd("assignment_tenants", row, "id", "tenants");
+export const saveTenant = (id, p) => childSave("assignment_tenants", id, p, "tenants");
+export const dropTenant = id => childDrop("assignment_tenants", id, "tenants");
+
+export const addAssignmentAddon = (aid, addonId) => work(async () => {
+  await go(`${REST}/assignment_addons`, { method: "POST",
+    headers: head({ Prefer: "return=minimal" }),
+    body: JSON.stringify([{ assignment_id: aid, addon_id: addonId }]) });
+  const a = cache.engagements[aid]; if (a) (a.addons ??= []).push(addonId);
+});
+export const dropAssignmentAddon = (aid, addonId) => work(async () => {
+  await go(`${REST}/assignment_addons?assignment_id=eq.${encodeURIComponent(aid)}&addon_id=eq.${encodeURIComponent(addonId)}`,
+    { method: "DELETE", headers: head() });
+  const a = cache.engagements[aid]; if (a) a.addons = (a.addons || []).filter(x => x !== addonId);
+});
 
 /* ---------- the service package catalogue ---------- */
 export async function loadCatalogue() {
