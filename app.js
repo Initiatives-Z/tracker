@@ -4,7 +4,7 @@
 import { APP_NAME, ORG_LABEL, KICKOFF_IST } from "./config.js";
 import * as C from "./client.js";
 import * as M from "./model.js";
-import { TRACKS, PACKAGES, fillTemplate } from "./tracks.js";
+import { fillTemplate } from "./tracks.js";
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -108,6 +108,7 @@ async function boot() {
 const TABS = [
   ["dash",   "My Dashboard", "all"],
   ["team",   "Team Metrics", "admin"],
+  ["cal",    "Calendar",     "all"],
   ["alloc",  "Allocation",   "all"],
   ["bll",    "BLL Tracker",  "all"],
   ["sf",     "Salesforce",   "all"],
@@ -119,7 +120,7 @@ const TABS = [
 ];
 const tabs = () => TABS.filter(t => t[2] === "all" || isAdmin());
 const U = { from: M.monday(M.today()), to: M.addDays(M.monday(M.today()), 4),
-            person: "__all", week: M.saturday(M.today()), rpType: "analysis" };
+            person: "__all", week: M.saturday(M.today()), rpType: "analysis", bllMode: "logged", calWeek: M.monday(M.today()), dashPerson: "" };
 
 const typing = () => {
   const a = document.activeElement;
@@ -141,7 +142,7 @@ function route() {                     // explicit action: always redraw
   if (view !== "a" && view !== "new" && !tabs().some(t => t[0] === view)) view = "dash";
   const active = (view === "a" || view === "new") ? "dash" : view;
   $("nav").innerHTML = tabs().map(([k, l]) => `<button data-nav="${k}" class="${k === active ? "on" : ""}">${l}</button>`).join("");
-  const fn = { dash: vDash, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs,
+  const fn = { dash: vDash, cal: vCal, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs,
                reports: vReports, setup: vSetup, users: vUsers, a: () => vAssignment(id), new: vNew }[view];
   $("app").innerHTML = fn ? fn() : vDash();
   window.scrollTo(0, 0);
@@ -155,7 +156,11 @@ const stepPill = s => s.done ? pill("ok", "Done") : s.locked ? pill("info", "Loc
   : s.soon ? pill("soon", "Due " + M.fdl(s.due)) : pill("", "Due " + M.fdl(s.due));
 const personOpts = (sel, all) => (all ? `<option value="__all"${sel === "__all" ? " selected" : ""}>Whole team</option>` : "")
   + (cfg().team || []).map(p => `<option${p === sel ? " selected" : ""}>${esc(p)}</option>`).join("");
-const myEngs = () => Object.values(engs()).filter(a => isAdmin() || a.person === myName());
+const viewPerson = () => isAdmin() ? (U.dashPerson || myName() || (cfg().team || [])[0] || "") : myName();
+const clientEngs = p => Object.values(engs()).filter(a =>
+  a.id !== "INTERNAL" && (!p || a.person === p || (a.support || []).includes(p)));
+const myEngs = () => clientEngs(viewPerson());
+const INTERNAL = () => engs()["INTERNAL"];
 
 function rangeControls() {
   return `<div class="controls">
@@ -170,90 +175,201 @@ function rangeControls() {
 
 /* ===================== 1 · My Dashboard ===================== */
 function vDash() {
-  const list = myEngs();
-  const now = M.today();
-  const due = list.flatMap(a => M.steps(a, now).filter(s => s.overdue || s.dueToday).map(s => ({ s, a })))
-    .sort((x, y) => x.s.due.localeCompare(y.s.due)).slice(0, 8);
-  const scope = isAdmin() ? U.person : myName();
-  const an = M.analyse(C.db(), U.from, U.to, isAdmin() && U.person === "__all" ? "__all" : scope);
-  const overdue = list.reduce((n, a) => n + M.progress(a, now).overdue, 0);
+  const who = viewPerson(), now = M.today(), cat = CAT();
+  const list = clientEngs(who);
+  const att = M.attention(C.db(), cat, who, now).slice(0, 12);
+  const wkFrom = M.monday(now), wkTo = M.addDays(wkFrom, 4);
+  const mine = M.rows(ents(), { person: who, from: wkFrom, to: wkTo });
+  const est = M.sum(mine, "est"), act = M.sum(mine, "act");
+  const days = M.workdays(wkFrom, wkTo);
+  const target = 8 * days.length;
+  const intRows = mine.filter(e => e.aid === "INTERNAL");
+  const intBy = {};
+  intRows.forEach(e => { intBy[e.task || "Internal"] = (intBy[e.task || "Internal"] || 0) + (+e.est || 0); });
+
+  const attRow = x => `<div class="due-row">
+    ${pill(x.kind, x.kind === "bad" ? "Overdue" : x.kind === "warn" ? "Due" : "Soon")}
+    <b>${esc(x.text)}</b><span class="muted">${esc(x.who)}</span>
+    ${x.hours ? `<span class="muted">${M.h(x.hours)} h</span>` : ""}
+    ${x.aid ? `<button class="btn sm" data-open="${esc(x.aid)}">Open</button>` : ""}
+    <span class="when">${x.when ? esc(M.fdl(x.when)) : ""}</span></div>`;
 
   return `<div class="rowflex">
-    <div><h1>My Dashboard</h1>
-      <p class="lede">${list.length ? `${list.length} assignment${list.length > 1 ? "s" : ""}.` : "No assignments yet."} Open one to work its checklist, or go to Allocation to log hours.</p></div>
-    <div style="display:flex;gap:9px">
-      <button class="btn" data-act="exportDash">Export</button>
-      ${isAdmin() ? `<button class="btn pri" data-act="goNew">+ New assignment</button>` : ""}
+    <div><h1>${isAdmin() && who && who !== myName() ? "Dashboard — " + esc(who) : "My Dashboard"}</h1>
+      <p class="lede">${list.length ? `${list.length} assignment${list.length > 1 ? "s" : ""}.` : "No assignments yet."}
+        Each one shows its own planned and logged hours. Internal time is below, not an assignment.</p></div>
+    <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">
+      ${isAdmin() ? `<label class="f">Showing<select id="cDashPerson">${personOpts(who)}</select></label>` : ""}
+      <button class="btn" data-act="goCal" title="Open the week calendar">📅 Calendar</button>
+      <button class="btn pri" data-act="goNew">+ New assignment</button>
     </div></div>
 
   <div class="grid g4">
     <div class="card stat accent"><b>${list.length}</b><span>active assignments</span></div>
-    <div class="card stat"><b>${M.h(an.act) || 0} h</b><span>actual of ${M.h(an.est) || 0} h estimated</span></div>
-    <div class="card stat good"><b>${an.billPct}%</b><span>of actual hours billable</span></div>
-    <div class="card stat ${overdue ? "bad" : ""}"><b>${overdue}</b><span>steps overdue</span></div>
+    <div class="card stat ${Math.abs(est - target) > 0.01 ? "bad" : "good"}"><b>${M.h(est) || 0} h</b>
+      <span>estimated this week of ${target} h (8 × ${days.length})</span></div>
+    <div class="card stat"><b>${M.h(act) || 0} h</b><span>actual logged this week</span></div>
+    <div class="card stat ${att.some(x => x.kind === "bad") ? "bad" : ""}"><b>${att.length}</b><span>things needing attention</span></div>
   </div>
 
-  ${due.length ? `<h2>Needs attention</h2>
-  <div class="card attention">${due.map(({ s, a }) => `<div class="due-row">
-    ${stepPill(s)}<b>${esc(s.title)}</b><span class="muted">${esc(a.client)}</span>
-    <span class="when">${esc(M.fdl(s.due))}</span></div>`).join("")}</div>` : ""}
+  <h2>Needs attention</h2>
+  <div class="card attention">${att.length ? att.map(attRow).join("")
+    : `<span class="muted">Nothing overdue, every meeting has a date, and the week adds up.</span>`}</div>
 
   <h2>Assignments</h2>
   <div class="card flush">${list.length ? list.map(a => {
-    const pr = M.progress(a, now), nx = M.nextStep(a, now), st = M.assignmentStatus(a, ents());
+    const pr = M.catProgress(a, cat, now), nx = M.catNext(a, cat, now);
+    const st = M.assignmentStatus(a, ents());
+    const unset = (a.meetings || []).filter(m => !m.meet_date).length;
     return `<button class="arow" data-open="${esc(a.id)}">
       <div><div class="client">${esc(a.client)}</div>
-        <div class="meta">${esc((TRACKS[a.pkg] || {}).label || a.pkg)} &nbsp;·&nbsp; ${esc(a.id)} &nbsp;·&nbsp; ${esc(M.fd(a.aStart))} → ${esc(a.aEnd ? M.fd(a.aEnd) : "—")} &nbsp;·&nbsp; ${M.h(a.plannedH) || 0} planned h</div>
-        <div class="next">${nx ? stepPill(nx) + " Next: " + esc(nx.title) : pill("ok", "All steps done")}</div></div>
+        <div class="meta">${esc(pkgName(a.packageId))}${(a.addons || []).length ? " + " + a.addons.length + " add-on" : ""}
+          &nbsp;·&nbsp; ${esc(a.id)} &nbsp;·&nbsp; ${esc(M.fd(a.aStart))} → ${esc(a.aEnd ? M.fd(a.aEnd) : "—")}</div>
+        <div class="next">${nx ? stepPill(nx) + " Next: " + esc(nx.title) : pill("ok", "All steps done")}
+          ${unset ? pill("warn", unset + " meeting" + (unset > 1 ? "s" : "") + " unscheduled") : ""}</div></div>
       <div style="display:flex;align-items:center">
-        <div class="right"><div class="pct">${pr.done} / ${pr.total} steps</div>
-          <div class="meter" style="margin-top:6px"><i style="width:${pr.pct}%;background:${st.pct > 100 ? "var(--bad)" : st.pct >= 90 ? "var(--warn)" : "var(--green)"}"></i></div>
-          <div class="meta" style="margin-top:5px">${M.h(st.logged) || 0} of ${M.h(st.planned) || 0} h logged</div></div>
+        <div class="right">
+          <div class="pct">${M.h(st.logged) || 0} of ${M.h(a.zifoH ?? st.planned) || 0} h</div>
+          <div class="meter" style="margin-top:6px"><i style="width:${Math.min(100, st.pct)}%;background:${st.pct > 100 ? "var(--bad)" : st.pct >= 90 ? "var(--warn)" : "var(--green)"}"></i></div>
+          <div class="meta" style="margin-top:5px">${pr.done} / ${pr.total} steps${a.benchlingH ? ` · ${M.h(a.benchlingH)} h Benchling` : ""}</div></div>
         <span class="chev" aria-hidden="true">›</span></div></button>`;
-  }).join("") : `<div class="card" style="border:0">No assignments yet.${isAdmin() ? " Create one to generate its checklist." : ""}</div>`}</div>
+  }).join("") : `<div class="card" style="border:0">No assignments yet. Create one to generate its checklist.</div>`}</div>
 
-  <h2>Hours ${M.fd(U.from)} – ${M.fd(U.to)}</h2>
-  ${rangeControls()}
-  <div class="card bars">${(an.per.length ? an.per : [{ person: myName(), est: 0, act: 0, ok: 0 }]).map(p => {
-    const max = Math.max(8 * an.days.length, p.est, p.act, 1);
-    return `<div class="row"><span>${esc(p.person)}</span>
-      <div class="track"><i style="width:${p.est / max * 100}%"></i><u style="width:${p.act / max * 100}%"></u>
-        <span class="m8" style="left:${8 * an.days.length / max * 100}%"></span></div>
-      <span class="num" style="text-align:right">${M.h(p.act) || 0} / ${M.h(p.est) || 0}</span></div>`;
-  }).join("")}
-    <div class="legend"><em><i class="dot" style="background:var(--blue)"></i>actual</em>
-      <em><i class="dot" style="background:var(--blue);opacity:.3"></i>estimated</em><em>| line = 8 h × working days</em></div></div>`;
+  <h2>Internal this week</h2>
+  <div class="card">${INTERNAL() ? (Object.keys(intBy).length
+    ? `<div class="bars">${Object.entries(intBy).sort((a, b) => b[1] - a[1]).map(([k, v]) => {
+        const max = Math.max(...Object.values(intBy), 1);
+        return `<div class="row"><span>${esc(k)}</span>
+          <div class="track"><u style="width:${v / max * 100}%"></u></div>
+          <span class="num" style="text-align:right">${M.h(v)} h</span></div>`; }).join("")}
+       <div class="legend"><em>${M.h(M.sum(intRows, "est"))} h planned · ${M.h(M.sum(intRows, "act"))} h actual</em></div></div>`
+    : `<span class="muted">Nothing booked to internal this week. Add it in Allocation.</span>`)
+    : `<span class="muted">Internal time is not set up yet.${isAdmin() ? " Turn it on in Setup." : ""}</span>`}</div>`;
+}
+
+/* ===================== Calendar ===================== */
+function vCal() {
+  const who = viewPerson(), cat = CAT();
+  const from = M.monday(U.calWeek || M.today()), days = M.workdays(from, M.addDays(from, 4));
+  const list = clientEngs(who);
+  const cell = {};
+  const put = (d, item) => { (cell[d] ??= []).push(item); };
+  list.forEach(a => {
+    (a.meetings || []).forEach(m => { if (m.meet_date && m.meet_date >= days[0] && m.meet_date <= days[4])
+      put(m.meet_date, { kind: "meeting", time: m.meet_time_ist, title: m.name, who: a.client,
+        aid: a.id, hours: +m.hours || 1, tz: a.tz }); });
+    M.catSteps(a, cat, M.today()).forEach(s => { if (s.due >= days[0] && s.due <= days[4])
+      put(s.due, { kind: s.done ? "done" : s.locked ? "locked" : s.overdue ? "late" : "task",
+        title: s.title, who: a.client, aid: a.id, hours: s.est }); });
+  });
+  const colour = k => k === "meeting" ? "var(--blue)" : k === "late" ? "var(--bad)"
+    : k === "done" ? "var(--green)" : k === "locked" ? "var(--line-2)" : "var(--muted)";
+
+  return `<div class="rowflex"><div><h1>Calendar</h1>
+    <p class="lede">The working week, with every meeting that has a date and every task due. Weekends are not shown.</p></div>
+    <div style="display:flex;gap:9px;align-items:center;flex-wrap:wrap">
+      ${isAdmin() ? `<label class="f">Showing<select id="cDashPerson">${personOpts(who)}</select></label>` : ""}
+      <button class="btn" data-act="calWk" data-d="-7">← Previous</button>
+      <button class="btn" data-act="calWk" data-d="7">Next →</button>
+      <button class="btn" data-act="calThis">This week</button></div></div>
+
+  <div class="grid" style="grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-top:8px">
+    ${days.map(d => {
+      const items = (cell[d] || []).sort((a, b) => (a.time || "zz").localeCompare(b.time || "zz"));
+      const load = items.reduce((n, x) => n + (+x.hours || 0), 0);
+      return `<div class="card flush" style="${d === M.today() ? "outline:2px solid var(--blue)" : ""}">
+        <div class="phase-head"><span>${esc(M.fdl(d))}</span>
+          ${load ? pill(load > 8 ? "bad" : "ok", M.h(load) + " h") : ""}</div>
+        <div style="padding:10px 12px;min-height:120px;display:flex;flex-direction:column;gap:8px">
+          ${items.map(x => `<div style="border-left:3px solid ${colour(x.kind)};padding:5px 0 5px 9px">
+            <div style="font-size:12.5px;font-weight:600">${x.kind === "meeting" ? esc(x.time) + " " : ""}${esc(x.title)}</div>
+            <div style="font-size:11.5px;color:var(--faint)">${esc(x.who)}${x.hours ? " · " + M.h(x.hours) + " h" : ""}</div>
+            ${x.kind === "meeting" && x.tz ? `<div style="font-size:11px;color:var(--faint)">${esc(M.kickoffTimes(x.time && false ? "" : days[0], x.tz).tz)}</div>` : ""}
+          </div>`).join("") || `<span class="muted" style="font-size:12.5px">Nothing scheduled</span>`}
+        </div></div>`;
+    }).join("")}
+  </div>
+  <div class="legend" style="margin-top:12px">
+    <em><i class="dot" style="background:var(--blue)"></i>meeting</em>
+    <em><i class="dot" style="background:var(--muted)"></i>task due</em>
+    <em><i class="dot" style="background:var(--bad)"></i>overdue</em>
+    <em><i class="dot" style="background:var(--green)"></i>done</em>
+    <em><i class="dot" style="background:var(--line-2)"></i>locked</em></div>`;
 }
 
 /* ===================== assignment page ===================== */
+const canEditAsg = a => isAdmin() || a.person === myName() || (a.support || []).includes(myName());
+
 function vAssignment(id) {
-  const a = engs()[id];
+  const a = engs()[id], cat = CAT(), now = M.today();
   if (!a) return `<div class="crumb"><a data-act="goDash">My Dashboard</a> › not found</div>
     <div class="card">That assignment no longer exists.</div>`;
-  const now = M.today();
-  const ph = M.phases(a, now), pr = M.progress(a, now), st = M.assignmentStatus(a, ents());
-  const k = a.kickoff ? M.kickoffTimes(a.kickoff, a.tz, KICKOFF_IST) : null;
-  const granted = !!(a.access && a.access.granted);
+  const ed = canEditAsg(a), dis = ed ? "" : " disabled";
+  const phases = M.catPhases(a, cat, now), pr = M.catProgress(a, cat, now);
+  const st = M.assignmentStatus(a, ents());
+  const tens = a.tenants || [], meets = (a.meetings || []).slice().sort((x, y) =>
+    String(x.meet_date || "zz").localeCompare(String(y.meet_date || "zz")));
+  const granted = tens.some(t => t.granted);
+  const addons = (CAT().packages || []).filter(p => p.is_addon);
+
+  const mtRow = m => {
+    const k = m.meet_date ? M.kickoffTimes(m.meet_date, a.tz, m.meet_time_ist) : null;
+    return `<tr>
+      <td><input data-mr="${m.id}" data-f="name" value="${esc(m.name)}" style="width:100%;min-width:190px"${dis}></td>
+      <td><input type="date" data-mr="${m.id}" data-f="meet_date" value="${esc(m.meet_date || "")}"${dis}></td>
+      <td><input data-mr="${m.id}" data-f="meet_time_ist" value="${esc(m.meet_time_ist)}" style="width:76px"${dis}></td>
+      <td class="muted" style="font-size:12px;white-space:normal;min-width:150px">${k
+        ? esc(k.local) + " " + esc(k.tz) + (k.localDay ? " (" + esc(k.localDay) + ")" : "")
+        : `<span class="pill warn">not scheduled</span>`}</td>
+      <td class="n"><input class="n" data-mr="${m.id}" data-f="hours" value="${esc(m.hours)}" style="width:56px;text-align:right"${dis}></td>
+      <td>${m.meet_date ? `<button class="btn sm" data-act="mtIcs" data-id="${esc(a.id)}" data-mid="${m.id}">.ics</button>` : ""}
+          <button class="btn sm" data-act="mtMail" data-id="${esc(a.id)}" data-mid="${m.id}">Copy email</button>
+          ${ed ? `<button class="btn sm" data-act="mtDrop" data-mid="${m.id}">✕</button>` : ""}</td></tr>`;
+  };
+
+  const tnRow = t => `<tr>
+    <td><select data-tn="${t.id}" data-f="kind"${dis}>${["Dev", "Test", "Prod"].map(k =>
+      `<option${t.kind === k ? " selected" : ""}>${k}</option>`).join("")}</select></td>
+    <td><input data-tn="${t.id}" data-f="name" value="${esc(t.name)}" placeholder="tenant name" style="width:100%;min-width:150px"${dis}></td>
+    <td><select data-tn="${t.id}" data-f="validation"${dis}>${["Non-validated", "Validated"].map(v =>
+      `<option${t.validation === v ? " selected" : ""}>${v}</option>`).join("")}</select></td>
+    <td><select data-tn="${t.id}" data-f="granted"${dis}>
+      <option value="false"${t.granted ? "" : " selected"}>Not granted</option>
+      <option value="true"${t.granted ? " selected" : ""}>Granted</option></select></td>
+    <td><input data-tn="${t.id}" data-f="link" value="${esc(t.link || "")}" placeholder="assignment link" style="width:100%;min-width:160px"${dis}></td>
+    <td><input type="file" accept="image/*" data-shot="${t.id}" style="width:150px"${dis}>
+      ${t.screenshot ? pill("ok", "attached") : `<span class="muted" style="font-size:11.5px">no screenshot</span>`}</td>
+    <td>${ed ? `<button class="btn sm" data-act="tnDrop" data-tid="${t.id}">✕</button>` : ""}</td></tr>`;
 
   return `<div class="crumb"><a data-act="goDash">My Dashboard</a> › ${esc(a.client)}</div>
   <div class="rowflex">
     <div><h1>${esc(a.client)}</h1>
-      <p class="muted" style="margin:0">${esc((TRACKS[a.pkg] || {}).label || a.pkg)} &nbsp;·&nbsp; ${esc(a.id)}</p></div>
+      <p class="muted" style="margin:0">${esc(pkgName(a.packageId))} &nbsp;·&nbsp; ${esc(a.id)}
+        ${a.weeklyTmi ? pill("info", "weekly TMI") : ""}</p></div>
     <div style="display:flex;gap:9px">
-      ${isAdmin() ? `<button class="btn" data-act="editAsg" data-id="${esc(a.id)}">Edit</button>` : ""}
+      ${ed ? `<button class="btn" data-act="editAsg" data-id="${esc(a.id)}">Edit</button>` : `<span class="ro">view only</span>`}
       <button class="btn pri" data-act="goAlloc">Log hours</button></div></div>
 
-  <div class="grid g3" style="margin-top:18px">
+  <div class="grid g4" style="margin-top:18px">
+    <div class="card stat accent"><b>${M.h(a.zifoH) || 0} h</b><span>Zifo planned — drives BLL and Salesforce</span></div>
+    <div class="card stat"><b>${M.h(a.benchlingH) || 0} h</b><span>Benchling — the client commitment</span></div>
+    <div class="card stat ${st.pct > 100 ? "bad" : st.pct >= 90 ? "warn" : "good"}"><b>${M.h(st.logged) || 0} h</b>
+      <span>logged · ${st.pct}% of Zifo hours</span></div>
+    <div class="card stat"><b>${pr.done} / ${pr.total}</b><span>steps done${pr.overdue ? ` · ${pr.overdue} overdue` : ""}</span></div>
+  </div>
+
+  <div class="grid g3" style="margin-top:14px">
     <div class="card"><h3>Assignment</h3><dl class="kv">
       <dt>Window</dt><dd>${esc(M.fd(a.aStart))} → ${esc(a.aEnd ? M.fd(a.aEnd) : "—")}</dd>
-      <dt>Package</dt><dd>${esc(a.pkg)}</dd>
-      <dt>Planned</dt><dd>${M.h(a.plannedH) || 0} h${a.weeklyH ? ` <span class="faint">(${M.h(a.weeklyH)} h / week)</span>` : ""}</dd>
-      <dt>Owner</dt><dd>${esc(a.person || "—")}</dd></dl></div>
+      <dt>Kickoff</dt><dd>${a.kickoff ? esc(M.fdl(a.kickoff)) : pill("warn", "not set")}</dd>
+      <dt>Go-live</dt><dd>${a.goLive ? esc(M.fdl(a.goLive)) : pill("warn", "not set")}</dd>
+      <dt>Owner</dt><dd>${esc(a.person || "—")}</dd>
+      <dt>Support</dt><dd>${(a.support || []).length ? esc((a.support || []).join(", ")) : "—"}</dd></dl></div>
     <div class="card"><h3>Project</h3><dl class="kv">
       <dt>Window</dt><dd>${esc(a.pStart ? M.fd(a.pStart) : "—")} → ${esc(a.pEnd ? M.fd(a.pEnd) : "—")}</dd>
-      <dt>Type</dt><dd>${esc(a.type || "—")}</dd>
+      <dt>Weekly TMI</dt><dd>${a.weeklyTmi ? `${M.h(a.weeklyH) || 0} h — holds the whole week` : "No"}</dd>
       <dt>Salesforce</dt><dd>${a.sfLink ? `<a href="${esc(a.sfLink)}" target="_blank" rel="noopener">Open assignment</a>` : "—"}</dd>
-      <dt>Logged</dt><dd>${M.h(st.logged) || 0} h of ${M.h(st.planned) || 0} h &nbsp;${pill(st.pct > 100 ? "bad" : st.pct >= 90 ? "warn" : "ok", st.state)}</dd></dl></div>
+      <dt>Status</dt><dd>${pill(st.pct > 100 ? "bad" : st.pct >= 90 ? "warn" : "ok", st.state)}</dd></dl></div>
     <div class="card"><h3>Account</h3><div class="acct">
       <div class="logo">${esc((a.client || "?").slice(0, 2).toUpperCase())}</div>
       <dl class="kv" style="margin:0">
@@ -262,88 +378,102 @@ function vAssignment(id) {
         <dt>Links</dt><dd>${a.website ? `<a href="${esc(a.website)}" target="_blank" rel="noopener">Website</a>` : ""}${a.website && a.linkedin ? " · " : ""}${a.linkedin ? `<a href="${esc(a.linkedin)}" target="_blank" rel="noopener">LinkedIn</a>` : ""}${!a.website && !a.linkedin ? "—" : ""}</dd></dl></div></div>
   </div>
 
-  ${k ? `<h2>Kickoff meeting</h2>
-  <div class="card" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
-    <div><b>${esc(M.fdl(a.kickoff))} · ${esc(k.ist)} IST</b>
-      <div class="note" style="margin-top:3px">${esc(k.local)} ${esc(k.tz)}${k.localDay ? " (" + esc(k.localDay) + ")" : ""} for the client</div></div>
-    <div style="margin-left:auto;display:flex;gap:9px;align-items:center">
-      <button class="btn" data-act="ics" data-id="${esc(a.id)}">Download .ics</button>
-      <button class="btn future" disabled>Book in calendar</button><span class="badge-soon">soon</span></div></div>` : ""}
+  <h2>Meetings</h2>
+  <p class="muted" style="margin-top:-4px">Every meeting needs a date and time. Times are entered in IST and shown in the client's timezone.</p>
+  <div class="scroll"><table><thead><tr><th>Meeting</th><th>Date</th><th>IST</th><th>Client time</th><th class="n">Hours</th><th></th></tr></thead>
+    <tbody>${meets.map(mtRow).join("") || `<tr><td colspan="6" class="muted">No meetings yet.</td></tr>`}</tbody></table></div>
+  ${ed ? `<p style="margin:12px 0 0"><button class="btn" data-act="mtAddRow" data-id="${esc(a.id)}">+ Add meeting</button>
+    <button class="btn" data-act="mtFromPkg" data-id="${esc(a.id)}">Add the ones this package expects</button></p>` : ""}
 
-  <h2>Tenant access ${granted ? pill("ok", "Granted") : pill("warn", "Not granted")}</h2>
-  <div class="card">
-    <div class="fgrid">
-      <label class="f">Tenant name<input data-ac="tenant" data-id="${esc(a.id)}" value="${esc((a.access || {}).tenant || "")}"${canEdit(a.person) ? "" : " disabled"}></label>
-      <label class="f">Validation status<select data-ac="validation" data-id="${esc(a.id)}"${canEdit(a.person) ? "" : " disabled"}>
-        ${["Non-validated", "Validated"].map(v => `<option${(a.access || {}).validation === v ? " selected" : ""}>${v}</option>`).join("")}</select></label>
-      <label class="f">Project end date<input type="date" data-ac="endDate" data-id="${esc(a.id)}" value="${esc((a.access || {}).endDate || a.pEnd || "")}"${canEdit(a.person) ? "" : " disabled"}></label>
-      <label class="f">Access granted<select data-ac="granted" data-id="${esc(a.id)}"${canEdit(a.person) ? "" : " disabled"}>
-        <option value="no"${granted ? "" : " selected"}>No</option><option value="yes"${granted ? " selected" : ""}>Yes</option></select></label>
-    </div>
-    <p style="margin:13px 0 0;display:flex;gap:9px;align-items:center;flex-wrap:wrap">
-      <button class="btn" data-act="mail" data-id="${esc(a.id)}" data-tpl="accessRequest">Copy access request</button>
-      <button class="btn future" disabled>Send request email</button><span class="badge-soon">soon</span></p>
-    ${granted ? "" : `<p class="note">${pr.locked} later step${pr.locked === 1 ? "" : "s"} stay locked until this is granted.</p>`}
-  </div>
+  <h2>Tenants ${granted ? pill("ok", "access granted") : pill("warn", "no access yet")}</h2>
+  <div class="scroll"><table><thead><tr><th>Type</th><th>Name</th><th>Validation</th><th>Access</th><th>Assignment link</th><th>Screenshot</th><th></th></tr></thead>
+    <tbody>${tens.map(tnRow).join("") || `<tr><td colspan="7" class="muted">No tenants yet.</td></tr>`}</tbody></table></div>
+  ${ed ? `<p style="margin:12px 0 0"><button class="btn" data-act="tnAdd" data-id="${esc(a.id)}">+ Add tenant</button>
+    <button class="btn" data-act="mail" data-id="${esc(a.id)}" data-tpl="accessRequest">Copy access request</button></p>` : ""}
+  ${granted ? "" : `<p class="note">${pr.locked} step${pr.locked === 1 ? "" : "s"} stay locked until a tenant is marked granted.</p>`}
 
-  ${ph.map((p, i) => `<h2>Phase ${i + 1} · ${esc(p.name)}</h2>
+  ${addons.length && ed ? `<h2>Add-ons</h2>
+  <div class="card"><div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center">
+    ${addons.map(x => (a.addons || []).includes(x.id)
+      ? `<span class="pill ok">${esc(x.name)} <button class="linkbtn" data-act="adDrop" data-id="${esc(a.id)}" data-add="${esc(x.id)}">remove</button></span>`
+      : `<button class="btn sm" data-act="adAdd" data-id="${esc(a.id)}" data-add="${esc(x.id)}">+ ${esc(x.name)}</button>`).join("")}
+  </div><p class="note">An add-on appends its phases and tasks to this assignment's schedule.</p></div>` : ""}
+
+  ${phases.map((p, i) => `<h2>Phase ${i + 1} · ${esc(p.name)}${p.pkg !== a.packageId ? ` <span class="badge-soon">${esc(p.pkg)}</span>` : ""}</h2>
   <div class="card flush">
-    <div class="phase-head"><span>${p.allLocked ? "Gated — unlocks when tenant access is granted" : esc(p.name)}</span>
+    <div class="phase-head"><span>${p.allLocked ? "Gated — unlocks when a tenant is granted" : esc(p.name)}</span>
       ${p.allLocked ? pill("info", "Locked") : pill(p.done === p.total ? "ok" : "warn", `${p.done} of ${p.total} done`)}</div>
     ${p.items.map(s => `<div class="step${s.done ? " done" : ""}${s.locked ? " locked" : ""}">
-      <button class="tick" data-tick="${esc(s.id)}" data-id="${esc(a.id)}"${s.locked || !canEdit(a.person) ? " disabled" : ""}
+      <button class="tick" data-tick="${esc(s.id)}" data-id="${esc(a.id)}"${s.locked || !ed ? " disabled" : ""}
         aria-label="${s.done ? "Mark not done" : "Mark done"}: ${esc(s.title)}">✓</button>
       <div><div class="title">${esc(s.title)}</div>
-        <div class="sub">${esc(M.fdl(s.due))}${s.est ? " · " + M.h(s.est) + " h planned" : ""}${s.overdue ? ' · <span style="color:var(--bad)">overdue</span>' : ""}</div></div>
+        <div class="sub">${esc(M.fdl(s.due))}${s.est ? " · " + M.h(s.est) + " h" : ""}${s.overdue ? ' · <span style="color:var(--bad)">overdue</span>' : ""}</div></div>
       <div style="display:flex;gap:6px;align-items:center">
-        ${s.tpl ? `<button class="btn sm" data-act="mail" data-id="${esc(a.id)}" data-tpl="${esc(s.tpl)}">Copy email</button>` : ""}
-        ${s.ics ? `<button class="btn sm" data-act="ics" data-id="${esc(a.id)}">.ics</button>` : ""}
-        ${s.ms ? `<button class="btn sm future" disabled>${s.ms === "drive" ? "Copy" : "Book"}</button><span class="badge-soon">soon</span>` : ""}
+        ${s.email ? `<button class="btn sm" data-act="mail" data-id="${esc(a.id)}" data-tpl="${esc(s.email)}">Copy email</button>` : ""}
         ${s.locked ? `<span class="ro">gated</span>` : ""}</div></div>`).join("")}
-  </div>`).join("")}
-
-  <h2>Microsoft 365 <span class="badge-soon">future enhancement</span></h2>
-  <div class="card"><p class="muted" style="margin:0 0 11px">Not connected. Each action has a working offline alternative today and will automate once tenant access is available.</p>
-    <div style="display:flex;gap:9px;flex-wrap:wrap">
-      ${["Book calendar event", "Send email from Outlook", "Add to Microsoft To Do", "Reminder notifications", "Copy slides to Drive"]
-        .map(t => `<button class="btn future" disabled>${t}</button>`).join("")}</div></div>`;
+  </div>`).join("") || `<div class="card" style="margin-top:14px">No package chosen, so there is no checklist. Edit the assignment and pick one.</div>`}`;
 }
 
 /* ===================== new / edit assignment ===================== */
 function vNew(edit) {
-  const a = edit || {};
-  const tzs = ["Asia/Kolkata", "Europe/London", "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Europe/Zurich", "Australia/Sydney", "Asia/Singapore"];
+  const a = edit || {}, cat = CAT();
+  const base = (cat.packages || []).filter(p => !p.is_addon);
+  const tzs = ["Asia/Kolkata", "Europe/London", "America/New_York", "America/Chicago",
+               "America/Denver", "America/Los_Angeles", "Europe/Zurich", "Australia/Sydney", "Asia/Singapore"];
+  const sel = a.packageId || (base[0] || {}).id || "";
+  const p = base.find(x => x.id === sel) || {};
   return `<div class="crumb"><a data-act="goDash">My Dashboard</a> › ${edit ? "Edit assignment" : "New assignment"}</div>
   <h1>${edit ? "Edit assignment" : "New assignment"}</h1>
-  <p class="lede">Taken from the Salesforce assignment. The service package decides which checklist is generated and how many weeks of phases are laid out.</p>
+  <p class="lede">From the Salesforce assignment. The service package fills in the hours and builds the checklist, so pick it first.</p>
   <form id="asgForm">
   <input type="hidden" id="fId" value="${esc(a.id || "")}">
+
+  <fieldset><legend>Service package</legend><div class="fgrid">
+    <label class="f wide">Package<select id="fPkg">${base.map(x =>
+      `<option value="${esc(x.id)}"${x.id === sel ? " selected" : ""}>${esc(x.name)} — ${M.h(x.benchling_hours)} h Benchling / ${M.h(x.zifo_hours)} h Zifo · ${x.weeks} weeks</option>`).join("")
+      || `<option value="">No packages — ask an administrator</option>`}</select></label>
+    <label class="f">Benchling hours<input class="n" id="fBench" value="${esc(M.h(a.benchlingH ?? p.benchling_hours) || "")}"></label>
+    <label class="f">Zifo hours<input class="n" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || "")}"></label>
+    <label class="f">Weekly TMI<select id="fTmi">
+      <option value="no"${a.weeklyTmi ? "" : " selected"}>No</option>
+      <option value="yes"${a.weeklyTmi ? " selected" : ""}>Yes — holds the whole week</option></select></label>
+    <label class="f">Weekly TMI hours<input class="n" id="fWeekly" value="${esc(a.weeklyH ?? "")}"></label>
+  </div>
+  <p class="note">Add-ons are attached after the assignment is created, on its own page.</p></fieldset>
+
   <fieldset><legend>Assignment</legend><div class="fgrid">
     <label class="f">Start date<input type="date" id="fAStart" value="${esc(a.aStart || M.today())}" required></label>
     <label class="f">End date<input type="date" id="fAEnd" value="${esc(a.aEnd || "")}"></label>
-    <label class="f">Assigned to<select id="fPerson">${personOpts(a.person || (cfg().team || [])[0])}</select></label>
-    <label class="f">Type<select id="fType">${["BFS", "BES"].map(t => `<option${a.type === t ? " selected" : ""}>${t}</option>`).join("")}</select></label>
-    <label class="f">Service package<select id="fPkg">${PACKAGES.map(p => `<option value="${p.id}"${a.pkg === p.id ? " selected" : ""}>${esc(p.label)}</option>`).join("")}</select></label>
-    <label class="f">Planned hours (total)<input class="n" id="fPlanned" value="${esc(a.plannedH ?? "")}"></label>
-    <label class="f">Weekly TMI hours<input class="n" id="fWeekly" value="${esc(a.weeklyH ?? "")}"></label>
-    <label class="f">Kickoff date<input type="date" id="fKickoff" value="${esc(a.kickoff || "")}"></label>
+    <label class="f">Owner<select id="fPerson">${personOpts(a.person || myName() || (cfg().team || [])[0])}</select></label>
+    <label class="f">Kickoff date<input type="date" id="fKickoff" value="${esc(a.kickoff || "")}" required></label>
+    <label class="f">Go-live date<input type="date" id="fGoLive" value="${esc(a.goLive || "")}" required></label>
+    <label class="f wide">Support — others who may log hours
+      <select id="fSupport" multiple size="3">${(cfg().team || []).map(t =>
+        `<option${(a.support || []).includes(t) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
     <label class="f wide">Salesforce assignment link<input id="fSf" value="${esc(a.sfLink || "")}" placeholder="https://…"></label>
   </div></fieldset>
+
   <fieldset><legend>Project</legend><div class="fgrid">
     <label class="f">Start date<input type="date" id="fPStart" value="${esc(a.pStart || "")}"></label>
     <label class="f">End date<input type="date" id="fPEnd" value="${esc(a.pEnd || "")}"></label>
     <label class="f wide">Project name<input id="fProject" value="${esc(a.project || "")}" placeholder="Client — implementation"></label>
   </div></fieldset>
+
   <fieldset><legend>Account</legend><div class="fgrid">
     <label class="f">Client name<input id="fClient" value="${esc(a.client || "")}" required></label>
     <label class="f">Account owner<input id="fOwner" value="${esc(a.accountOwner || "")}"></label>
-    <label class="f">Timezone (billing address)<select id="fTz">${tzs.map(t => `<option${(a.tz || "America/Chicago") === t ? " selected" : ""}>${t}</option>`).join("")}</select></label>
+    <label class="f">Timezone (billing address)<select id="fTz">${tzs.map(t =>
+      `<option${(a.tz || "America/Chicago") === t ? " selected" : ""}>${t}</option>`).join("")}</select></label>
     <label class="f">Website<input id="fWeb" value="${esc(a.website || "")}" placeholder="https://…"></label>
     <label class="f">LinkedIn<input id="fLi" value="${esc(a.linkedin || "")}" placeholder="https://linkedin.com/company/…"></label>
   </div></fieldset>
+
   <div class="card" style="background:var(--lime-100);border-color:var(--lime);margin-bottom:18px">
     <b>What happens when you save</b>
-    <p class="muted" style="margin:5px 0 0;font-size:13px">The checklist for the chosen package is laid out from the dates above, the kickoff is shown at 09:00 IST and in the client's timezone, and post-access steps stay locked until tenant access is granted.</p></div>
+    <p class="muted" style="margin:5px 0 0;font-size:13px">The package's phases and tasks are laid out from your dates,
+      every meeting it expects is added for you to schedule, and a Prod tenant is created.
+      Gated tasks stay locked until a tenant is marked granted.</p></div>
+
   <div style="display:flex;gap:10px;flex-wrap:wrap">
     <button class="btn pri" type="submit">${edit ? "Save changes" : "Create assignment"}</button>
     <button class="btn" type="button" data-act="goDash">Cancel</button>
@@ -390,97 +520,144 @@ function vTeam() {
 }
 
 /* ===================== 3 · Allocation ===================== */
+const allocKey = (d, p) => `alloc:${p}:${d}`;
+const hiddenRows = () => (S.hidden ??= {});
+
+function allocLines(person, d) {
+  const cat = CAT(), out = [];
+  clientEngs(person).forEach(a => {
+    const steps = M.catSteps(a, cat, M.today()).filter(s => s.inAllocation);
+    const near = steps.filter(s => !s.done || s.due === d);
+    (near.length ? near : steps).forEach(s =>
+      out.push({ aid: a.id, client: a.client, sid: s.id, task: s.title, est: s.est }));
+  });
+  if (INTERNAL()) (cfg().internalTasks || DEFAULT_INTERNAL).forEach(t =>
+    out.push({ aid: "INTERNAL", client: "Internal", sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-"), task: t, est: 0 }));
+  M.rows(ents(), { person, from: d, to: d }).forEach(e => {
+    if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
+      out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId, task: e.task || "Other", est: 0 });
+  });
+  const hid = hiddenRows()[allocKey(d, person)] || [];
+  return out.filter(x => !hid.includes(x.aid + "|" + x.sid));
+}
+
 function vAlloc() {
   if (!isAdmin() && !myName()) return `<h1>Allocation</h1><div class="card">Your account is not linked to a team name yet. Ask an administrator to link it in Users.</div>`;
-  const person = isAdmin() ? (U.person === "__all" ? (cfg().team || [])[0] || "" : U.person) : myName();
+  const all = isAdmin() && U.person === "__all";
+  const people = all ? (cfg().team || []) : [isAdmin() ? (U.person === "__all" ? (cfg().team || [])[0] : U.person) : myName()];
   const days = M.workdays(U.from, U.to).slice(0, 14);
-  const mine = Object.values(engs()).filter(a => a.person === person);
-  const internal = engs()["INTERNAL"] ? [engs()["INTERNAL"]] : [];
-  const avail = [...mine, ...internal];
 
-  const dayCard = d => {
+  const dayFor = (d, person) => {
+    const ed = canEdit(person), dis = ed ? "" : " disabled";
+    const lines = allocLines(person, d);
     const r = M.rows(ents(), { person, from: d, to: d });
     const est = M.sum(r, "est"), act = M.sum(r, "act");
-    const lines = [];
-    avail.forEach(a => {
-      const sts = a.id === "INTERNAL"
-        ? (cfg().internalTasks || DEFAULT_INTERNAL).map(t => ({ id: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-"), title: t }))
-        : M.steps(a, M.today());
-      const used = r.filter(e => e.aid === a.id);
-      const ids = new Set(sts.map(s => s.id));
-      used.forEach(e => { if (!ids.has(e.stepId)) { ids.add(e.stepId); sts.push({ id: e.stepId, title: e.task || "Other" }); } });
-      sts.forEach((s, i) => lines.push({ a, s, first: i === 0 }));
-    });
+    let last = "";
     return `<div class="card flush" style="margin-bottom:16px;border-left:6px solid var(--green-100)">
       <div class="phase-head" style="background:var(--green-100)">
         <h3>${esc(person)} · ${esc(M.fdl(d))}</h3>
-        <span>Estimated ${pill(Math.abs(est - 8) < .01 ? "ok" : "bad", (M.h(est) || 0) + " h")}
-          &nbsp;Actual ${pill("warn", (M.h(act) || 0) + " h")}
-          ${canEdit(person) ? `<button class="btn sm" data-act="copyEA" data-d="${d}" data-p="${esc(person)}" style="margin-left:8px">Actual = Estimate</button>` : ""}</span></div>
+        <span>Estimated <span class="pill ${Math.abs(est - 8) < .01 ? "ok" : "bad"}" data-tot="${d}|${esc(person)}|est">${M.h(est) || 0} h</span>
+          &nbsp;Actual <span class="pill warn" data-tot="${d}|${esc(person)}|act">${M.h(act) || 0} h</span>
+          ${ed ? `<button class="btn sm" data-act="copyEA" data-d="${d}" data-p="${esc(person)}" style="margin-left:8px">Actual = Estimate</button>` : ""}</span></div>
       <div class="scroll" style="border:0;border-radius:0"><table><thead><tr>
-        <th style="min-width:150px">Assignment</th><th style="min-width:200px">Task</th><th class="n">Estimated</th><th class="n">Actual</th><th style="min-width:200px">Comments</th>
-      </tr></thead><tbody>${lines.map(({ a, s, first }) => {
-        const key = M.entryKey(d, person, a.id, s.id);
+        <th style="min-width:140px">Assignment</th><th style="min-width:210px">Task</th>
+        <th class="n">Estimated</th><th class="n">Actual</th><th style="min-width:180px">Comments</th><th></th>
+      </tr></thead><tbody>${lines.map(L => {
+        const key = M.entryKey(d, person, L.aid, L.sid);
         const e = ents()[key] || {};
-        const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(a.id)}" data-sid="${esc(s.id)}" data-task="${esc(s.title)}"`;
-        const dis = canEdit(person) ? "" : " disabled";
-        return `<tr><td style="font-weight:${first ? 650 : 400}">${first ? esc(a.client) : ""}</td>
-          <td>${esc(s.title)}</td>
-          <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}></td>
+        const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
+        const first = L.client !== last; last = L.client;
+        return `<tr><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
+          <td><input ${at} data-f="task" value="${esc(e.task || L.task)}" style="width:100%"${dis}></td>
+          <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
-          <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td></tr>`;
-      }).join("") || `<tr><td colspan="5" class="muted">Nothing assigned. ${isAdmin() ? "Create an assignment first." : "Ask an administrator."}</td></tr>`}</tbody></table></div></div>`;
+          <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
+          <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
+      }).join("") || `<tr><td colspan="6" class="muted">Nothing to log. Create an assignment, or turn on internal time in Setup.</td></tr>`}
+      </tbody></table></div>
+      ${ed && (hiddenRows()[allocKey(d, person)] || []).length ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line)">
+        <button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${(hiddenRows()[allocKey(d, person)] || []).length} removed row(s)</button></p>` : ""}
+    </div>`;
   };
 
+  const body = all
+    ? days.map(d => `<h2>${esc(M.fdl(d))}</h2>` + people.map(p => dayFor(d, p)).join("")).join("")
+    : days.map(d => dayFor(d, people[0])).join("");
+
   return `<h1>Allocation</h1>
-  <p class="lede">${isAdmin() ? "Pick a person and the dates." : `Your allocation, ${esc(myName())}.`} Hours save as you type and feed BLL, Salesforce, Prima and the metrics.</p>
+  <p class="lede">${isAdmin() ? "Pick a person, or the whole team to see a day at a time." : `Your allocation, ${esc(myName())}.`}
+    Rows come from your assignments. Rename a task, or remove it for that day — nothing is deleted.</p>
   ${rangeControls()}
-  ${days.length ? days.map(dayCard).join("") : `<div class="card">No working days in that range.</div>`}`;
+  ${days.length ? body : `<div class="card">No working days in that range.</div>`}`;
 }
 
 /* ===================== 4 · BLL Tracker ===================== */
-function vBll() {
-  const c = cfg();
-  const weeks = Array.from({ length: +c.bllWeeks || 34 }, (_, i) => M.addDays(M.monday(c.bllStart || M.today()), 7 * i));
-  const person = isAdmin() ? U.person : myName();
-  const list = Object.values(engs());
-  const cell = {};
+const bllWeeks = () => { const c = cfg();
+  return Array.from({ length: +c.bllWeeks || 34 }, (_, i) => M.addDays(M.monday(c.bllStart || M.today()), 7 * i)); };
+
+/* One block per person: their assignments down, weeks across. */
+function bllFor(person, billableOnly) {
+  const W = bllWeeks(), cell = {};
   M.rows(ents(), { person }).forEach(e => {
+    if (billableOnly && !M.isBillable(e, engs())) return;
     const k = e.aid + "|" + M.monday(e.date);
     cell[k] = (cell[k] || 0) + (+e.act || 0);
   });
+  const ids = [...new Set(Object.keys(cell).map(k => k.split("|")[0]))];
+  const list = ids.map(id => engs()[id]).filter(Boolean)
+    .concat(clientEngs(person).filter(a => !ids.includes(a.id)))
+    .filter((v, i, arr) => arr.indexOf(v) === i);
+  return { W, cell, list };
+}
+
+function vBll() {
+  const people = isAdmin() ? (U.person === "__all" ? (cfg().team || []) : [U.person]) : [myName()];
+  const bill = U.bllMode === "billable";
   const cw = M.monday(M.today());
-  const colT = weeks.map(w => list.reduce((s, a) => s + (cell[a.id + "|" + w] || 0), 0));
-  return `<h1>BLL tracker ${isAdmin() ? "" : `<span class="ro">view only</span>`}</h1>
-  <p class="lede">Built from actual hours. Logged counts every hour; billable counts client assignments only. Weeks start on Monday.</p>
+
+  const block = person => {
+    const { W, cell, list } = bllFor(person, bill);
+    const colT = W.map(w => list.reduce((n, a) => n + (cell[a.id + "|" + w] || 0), 0));
+    const grand = colT.reduce((x, y) => x + y, 0);
+    return `<h2>${esc(person)} <span class="muted" style="font-weight:400;font-size:14px">· ${M.h(grand) || 0} h ${bill ? "billable" : "logged"}</span></h2>
+    <div class="scroll" style="margin-bottom:18px"><table><thead><tr>
+      <th style="min-width:160px">Assignment</th><th>Package</th><th class="n">Planned</th>
+      ${W.map(w => `<th class="n"${w === cw ? ' style="outline:2px solid var(--blue);outline-offset:-2px"' : ""}>${M.fd(w)}</th>`).join("")}
+      <th class="n">Total</th><th class="n">Remaining</th><th>Status</th></tr></thead><tbody>
+      ${list.map(a => { const v = W.map(w => cell[a.id + "|" + w] || 0);
+        const tot = v.reduce((x, y) => x + y, 0);
+        const planned = +a.zifoH || +a.plannedH || 0;
+        const pct = planned ? Math.round(tot / planned * 100) : 0;
+        return `<tr><td>${esc(a.client || a.id)}</td><td class="muted">${esc(pkgName(a.packageId))}</td>
+          <td class="n num">${M.h(planned) || ""}</td>
+          ${v.map(x => `<td class="n num${x ? "" : " zero"}">${x ? M.h(x) : "·"}</td>`).join("")}
+          <td class="n num"><b>${M.h(tot) || 0}</b></td>
+          <td class="n num">${planned ? M.h(planned - tot) || 0 : ""}</td>
+          <td>${planned ? pill(pct > 100 ? "bad" : pct >= 90 ? "warn" : "ok", pct + "%") : ""}</td></tr>`;
+      }).join("") || `<tr><td colspan="${W.length + 6}" class="muted">No hours for ${esc(person)}.</td></tr>`}
+      <tr class="tot"><td>Weekly total</td><td></td><td></td>
+        ${colT.map(v => `<td class="n num">${M.h(v) || 0}</td>`).join("")}
+        <td class="n num">${M.h(grand) || 0}</td><td></td><td></td></tr>
+    </tbody></table></div>`;
+  };
+
+  return `<h1>BLL tracker</h1>
+  <p class="lede">One block per person — their assignments and the hours behind them, week by week.
+    Logged counts every hour; billable counts client assignments only.</p>
   <div class="controls">
     ${isAdmin() ? `<label class="f">Person<select id="cPerson">${personOpts(U.person, true)}</select></label>` : ""}
-    <button class="btn" data-act="xlsxBll">Download BLL Excel</button></div>
-  <div class="scroll"><table><thead><tr><th>Assignment</th><th>Package</th>
-    ${weeks.map(w => `<th class="n"${w === cw ? ' style="outline:2px solid var(--blue);outline-offset:-2px"' : ""}>${M.fd(w)}</th>`).join("")}
-    <th class="n">Total</th></tr></thead><tbody>
-    ${list.map(a => { const v = weeks.map(w => cell[a.id + "|" + w] || 0); const t = v.reduce((x, y) => x + y, 0);
-      return `<tr><td>${esc(a.client)}</td><td class="muted">${esc(a.pkg || "")}</td>
-        ${v.map(x => `<td class="n num${x ? "" : " zero"}">${x ? M.h(x) : "·"}</td>`).join("")}
-        <td class="n num"><b>${M.h(t) || 0}</b></td></tr>`; }).join("") || `<tr><td colspan="3" class="muted">No assignments yet.</td></tr>`}
-    <tr class="tot"><td>Total weekly hours</td><td></td>${colT.map(v => `<td class="n num">${M.h(v) || 0}</td>`).join("")}
-      <td class="n num">${M.h(colT.reduce((x, y) => x + y, 0)) || 0}</td></tr>
-  </tbody></table></div>
-  <h2>Project details</h2>
-  <div class="scroll"><table><thead><tr><th>Client</th><th>Package</th><th class="n">Planned h</th><th class="n">Logged h</th><th class="n">Remaining</th><th class="n">% complete</th><th>Status</th></tr></thead><tbody>
-    ${list.map(a => { const st = M.assignmentStatus(a, ents());
-      return `<tr><td>${esc(a.client)}</td><td class="muted">${esc(a.pkg || "")}</td>
-        <td class="n num">${M.h(st.planned) || 0}</td><td class="n num">${M.h(st.logged) || 0}</td>
-        <td class="n num">${st.planned ? M.h(st.planned - st.logged) || 0 : ""}</td>
-        <td class="n num">${st.planned ? st.pct + "%" : ""}</td>
-        <td>${pill(st.pct > 100 ? "bad" : st.pct >= 90 ? "warn" : st.logged ? "ok" : "", st.state)}</td></tr>`; }).join("")}
-  </tbody></table></div>`;
+    <label class="f">Count<select id="cBllMode">
+      <option value="logged"${bill ? "" : " selected"}>Logged (Prima)</option>
+      <option value="billable"${bill ? " selected" : ""}>Billable (Salesforce)</option></select></label>
+    <button class="btn pri" data-act="xlsxBll">Download — a sheet per person</button></div>
+  ${people.filter(Boolean).map(block).join("") || `<div class="card">No team members set up yet.</div>`}`;
 }
 
 /* ===================== 5 · Salesforce ===================== */
 const SF_HEAD = ["Resource", "pse__Resource__c", "Project", "pse__Assignment__c", "pse__Start_Date__c", "pse__End_Date__c",
   "pse__Sunday_Hours__c", "pse__Monday_Hours__c", "pse__Tuesday_Hours__c", "pse__Wednesday_Hours__c",
   "pse__Thursday_Hours__c", "pse__Friday_Hours__c", "pse__Saturday_Hours__c", "pse__Billable__c", "pse__Status__c", "Notes"];
+
 function sfData(person, end) {
   const start = M.addDays(end, -6);
   const days = Array.from({ length: 7 }, (_, i) => M.addDays(start, i));
@@ -501,52 +678,75 @@ function sfRows(person, end) {
   });
 }
 function vSf() {
-  const person = isAdmin() ? (U.person === "__all" ? (cfg().team || [])[0] || "" : U.person) : myName();
-  const { start, end, days, by, notes } = sfData(person, U.week);
-  const ids = Object.keys(by);
-  const col = days.map((_, i) => ids.reduce((s, k) => s + by[k][i], 0));
+  const people = isAdmin() ? (U.person === "__all" ? (cfg().team || []) : [U.person]) : [myName()];
+  const block = person => {
+    const { start, end, days, by, notes } = sfData(person, U.week);
+    const ids = Object.keys(by);
+    const col = days.map((_, i) => ids.reduce((n, k) => n + by[k][i], 0));
+    return `<h2>${esc(person)} <span class="muted" style="font-weight:400;font-size:14px">· week ending ${esc(M.fd(end))}</span></h2>
+    <div class="scroll" style="margin-bottom:18px"><table><thead><tr>
+      <th style="min-width:170px">Project / Assignment</th><th>Assignment ID</th>
+      ${days.map(d => `<th class="n">${M.fdl(d)}</th>`).join("")}<th class="n">Sum</th><th>Notes</th></tr></thead><tbody>
+      ${ids.map(k => { const a = engs()[k] || {};
+        return `<tr><td>${esc(a.client || k)}</td><td class="muted">${esc(a.sfId || "–")}</td>
+          ${by[k].map(v => `<td class="n num${v ? "" : " zero"}">${v.toFixed(2)}</td>`).join("")}
+          <td class="n num"><b>${M.h(by[k].reduce((x, y) => x + y, 0))}</b></td>
+          <td class="muted" style="white-space:normal;min-width:190px">${esc((notes[k] || []).join("; "))}</td></tr>`;
+      }).join("") || `<tr><td colspan="11" class="muted">No billable hours between ${M.fd(start)} and ${M.fd(end)}.</td></tr>`}
+      ${ids.length ? `<tr class="tot"><td>Total</td><td></td>${col.map(v => `<td class="n num">${v.toFixed(2)}</td>`).join("")}
+        <td class="n num">${col.reduce((x, y) => x + y, 0).toFixed(2)}</td><td></td></tr>` : ""}
+    </tbody></table></div>`;
+  };
   return `<h1>Salesforce time entry</h1>
-  <p class="lede">Laid out like the PSA Time Entry page: week ending Saturday, Sunday to Saturday, billable assignments only.</p>
+  <p class="lede">The PSA Time Entry layout, one block per person. Week ends Saturday, billable assignments only.</p>
   <div class="controls">
     ${isAdmin() ? `<label class="f">Resource<select id="cPerson">${personOpts(U.person, true)}</select></label>` : ""}
     <label class="f">Week ending (Saturday)<input type="date" id="cWeek" value="${U.week}"></label>
     <button class="btn" data-act="sfWk" data-d="-7">←</button><button class="btn" data-act="sfWk" data-d="7">→</button>
-    <button class="btn pri" data-act="sfCopy"${ids.length ? "" : " disabled"}>Copy hours</button>
-    <button class="btn" data-act="sfCsv"${ids.length ? "" : " disabled"}>Timecard CSV</button></div>
-  <div class="scroll"><table><thead><tr><th>Project / Assignment</th><th>Assignment ID</th>
-    ${days.map(d => `<th class="n">${M.fdl(d)}</th>`).join("")}<th class="n">Sum</th><th>Notes</th></tr></thead><tbody>
-    ${ids.map(k => { const a = engs()[k] || {};
-      return `<tr><td>${esc(a.client || k)}</td><td class="muted">${esc(a.sfId || "–")}</td>
-        ${by[k].map(v => `<td class="n num${v ? "" : " zero"}">${v.toFixed(2)}</td>`).join("")}
-        <td class="n num"><b>${M.h(by[k].reduce((x, y) => x + y, 0))}</b></td>
-        <td class="muted" style="white-space:normal;min-width:200px">${esc((notes[k] || []).join("; "))}</td></tr>`; }).join("")
-      || `<tr><td colspan="11" class="muted">No billable hours for ${esc(person || "—")} between ${M.fd(start)} and ${M.fd(end)}.</td></tr>`}
-    ${ids.length ? `<tr class="tot"><td>Total</td><td></td>${col.map(v => `<td class="n num">${v.toFixed(2)}</td>`).join("")}
-      <td class="n num">${col.reduce((x, y) => x + y, 0).toFixed(2)}</td><td></td></tr>` : ""}
-  </tbody></table></div>`;
+    <button class="btn pri" data-act="sfCopy">Copy hours</button>
+    <button class="btn" data-act="sfCsv">Timecard CSV</button>
+    <button class="btn" data-act="xlsxSf">Download — a sheet per person</button></div>
+  ${people.filter(Boolean).map(block).join("") || `<div class="card">No team members set up yet.</div>`}`;
 }
 
 /* ===================== 6 · Prima ===================== */
+function primaRows(person, start) {
+  const days = Array.from({ length: 7 }, (_, i) => M.addDays(start, i));
+  const by = {};
+  M.rows(ents(), { person, from: start, to: M.addDays(start, 6) }).forEach(e => {
+    const k = e.person + "|" + e.aid + "|" + (e.task || "");
+    (by[k] ??= { v: Array(7).fill(0) }).v[M.dow(e.date)] += +e.act || 0;
+    by[k].billable = M.isBillable(e, engs());
+  });
+  return Object.entries(by).map(([k, o]) => {
+    const [p, aid, task] = k.split("|");
+    const a = engs()[aid] || {};
+    return { person: p, client: a.client || aid, task, billable: o.billable, v: o.v,
+             total: +o.v.reduce((x, y) => x + y, 0).toFixed(2) };
+  }).filter(r => r.total > 0).sort((a, b) =>
+    a.person.localeCompare(b.person) || Number(a.billable === b.billable ? 0 : a.billable ? -1 : 1) ||
+    a.client.localeCompare(b.client));
+}
 function vPrima() {
   const start = M.monday(U.from);
   const days = Array.from({ length: 7 }, (_, i) => M.addDays(start, i));
-  const by = {};
-  M.rows(ents(), { from: start, to: M.addDays(start, 6), person: U.person }).forEach(e => {
-    const k = e.person + "|" + e.aid;
-    (by[k] ??= Array(7).fill(0))[M.dow(e.date)] += +e.act || 0;
-  });
-  const list = Object.entries(by);
+  const R = primaRows(U.person === "__all" ? "__all" : U.person, start);
+  const bil = R.filter(r => r.billable), non = R.filter(r => !r.billable);
+  const sect = (title, rows2, kind) => `<h2>${title} <span class="muted" style="font-weight:400;font-size:14px">· ${M.h(rows2.reduce((n, r) => n + r.total, 0)) || 0} h</span></h2>
+    <div class="scroll" style="margin-bottom:18px"><table><thead><tr>
+      <th>Person</th><th>Assignment</th><th style="min-width:200px">Task</th>
+      ${days.map(d => `<th class="n">${M.fdl(d)}</th>`).join("")}<th class="n">Total</th></tr></thead><tbody>
+      ${rows2.map(r => `<tr><td>${esc(r.person)}</td><td>${esc(r.client)}</td><td>${esc(r.task || "—")}</td>
+        ${r.v.map(x => `<td class="n num${x ? "" : " zero"}">${x ? M.h(x) : "·"}</td>`).join("")}
+        <td class="n num"><b>${M.h(r.total)}</b></td></tr>`).join("")
+        || `<tr><td colspan="${days.length + 4}" class="muted">Nothing ${kind} this week.</td></tr>`}
+    </tbody></table></div>`;
   return `<h1>Prima log</h1>
-  <p class="lede">All actual hours for the week — billable and internal — by person and assignment.</p>
+  <p class="lede">Every actual hour for the week, split into billable and non-billable, with the task name against each row.</p>
   ${rangeControls()}
-  <div class="scroll"><table><thead><tr><th>Person</th><th>Assignment</th>
-    ${days.map(d => `<th class="n">${M.fdl(d)}</th>`).join("")}<th class="n">Total</th></tr></thead><tbody>
-    ${list.map(([k, v]) => { const [p, aid] = k.split("|"); const a = engs()[aid] || {};
-      return `<tr><td>${esc(p)}</td><td>${esc(a.client || aid)}</td>
-        ${v.map(x => `<td class="n num${x ? "" : " zero"}">${x ? M.h(x) : "·"}</td>`).join("")}
-        <td class="n num"><b>${M.h(v.reduce((x, y) => x + y, 0))}</b></td></tr>`; }).join("")
-      || `<tr><td colspan="10" class="muted">No hours logged this week.</td></tr>`}
-  </tbody></table></div>`;
+  ${sect("Billable", bil, "billable")}
+  ${sect("Non-billable", non, "non-billable")}
+  <p class="note">Prima classification codes can be added once you supply them.</p>`;
 }
 
 /* ===================== 7 · Reports ===================== */
@@ -556,6 +756,7 @@ const REPORTS = {
   person:    "Person summary",
   project:   "Assignment status & accrual",
   checklist: "Checklist status (every step, every assignment)",
+  meetings:  "Meetings and their scheduled times",
   sf:        "Salesforce timecard import",
   prima:     "Prima weekly hours"
 };
@@ -585,9 +786,15 @@ function buildReport(type) {
     ...Object.values(engs()).map(a => { const st = M.assignmentStatus(a, ents()), pr = M.progress(a, M.today());
       return [a.client, a.id, a.pkg, a.person, st.planned, +st.logged.toFixed(2),
         st.planned ? +(st.planned - st.logged).toFixed(2) : "", st.planned ? st.pct : "", st.state, pr.done, pr.total, pr.overdue]; })]]);
-  if (type === "checklist") sheets.push(["Checklist", [["Client", "Assignment", "Phase", "Step", "Due", "State", "Planned h"],
-    ...Object.values(engs()).flatMap(a => M.steps(a, M.today()).map(s =>
-      [a.client, a.id, s.phase, s.title, s.due, s.done ? "Done" : s.locked ? "Locked" : s.overdue ? "Overdue" : "Open", s.est || ""]))]]);
+  if (type === "checklist") sheets.push(["Checklist", [["Client", "Assignment", "Package", "Phase", "Step", "Due", "State", "Zifo h"],
+    ...Object.values(engs()).filter(a => a.id !== "INTERNAL").flatMap(a => M.catSteps(a, CAT(), M.today()).map(s =>
+      [a.client, a.id, pkgName(a.packageId), s.phase, s.title, s.due,
+       s.done ? "Done" : s.locked ? "Locked" : s.overdue ? "Overdue" : "Open", s.est || ""]))]]);
+  if (type === "meetings") sheets.push(["Meetings", [["Client", "Assignment", "Meeting", "Date", "IST", "Client time", "Hours"],
+    ...Object.values(engs()).filter(a => a.id !== "INTERNAL").flatMap(a => (a.meetings || []).map(m => {
+      const k = m.meet_date ? M.kickoffTimes(m.meet_date, a.tz, m.meet_time_ist) : null;
+      return [a.client, a.id, m.name, m.meet_date || "not set", m.meet_time_ist,
+        k ? `${k.local} ${k.tz}${k.localDay ? " (" + k.localDay + ")" : ""}` : "", m.hours]; }))]]);
   if (type === "sf") sheets.push(["Timecards", [SF_HEAD, ...(cfg().team || []).flatMap(p => sfRows(p, U.week))]]);
   if (type === "prima") sheets.push(["Prima", [["Person", "Assignment", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Total"],
     ...(() => { const start = M.monday(U.from), by = {};
@@ -655,17 +862,20 @@ function vSetup() {
   </div>
   <h2>Service packages</h2>
   <div class="scroll"><table><thead><tr><th>Package</th><th>Type</th><th class="n">Weeks</th><th class="n">Steps</th><th>Phases</th></tr></thead><tbody>
-    ${PACKAGES.map(p => { const t = TRACKS[p.id];
-      return `<tr><td>${esc(p.label)}</td><td>${esc(p.type)}</td><td class="n num">${t.weeks || "open"}</td>
-        <td class="n num">${t.phases.reduce((s, x) => s + x.items.length, 0)}</td>
-        <td class="muted">${t.phases.map(x => esc(x.name)).join(" → ")}</td></tr>`; }).join("")}
+    ${(CAT().packages || []).map(p => { const t = { weeks: p.weeks };
+      const phs = (CAT().phases || []).filter(x => x.package_id === p.id);
+      const tks = (CAT().tasks || []).filter(x => x.package_id === p.id);
+      return `<tr><td>${esc(p.name)}</td><td>${esc(p.kind)}</td><td class="n num">${p.weeks || "open"}</td>
+        <td class="n num">${tks.length}</td>
+        <td class="muted">${phs.map(x => esc(x.name)).join(" → ")}</td></tr>`; }).join("")}
   </tbody></table></div>
-  <p class="note">Packages and their steps live in <code>tracks.js</code>. Edit that file to change the delivery process.</p>`;
+  <p class="note">Edit any of this on the <b>Packages</b> tab. Changes reach assignments created afterwards.</p>`;
 }
 
 
 /* ===================== Packages (admin) ===================== */
 const CAT = () => C.catalogue() || { packages: [], phases: [], tasks: [], meetings: [] };
+const pkgName = id => { const p = (CAT().packages || []).find(x => x.id === id); return p ? p.name : (id || "No package"); };
 let pkSel = "", pkTab = "phases";
 
 function pkReconcile(p) {
@@ -852,6 +1062,64 @@ function vUsers() {
 }
 
 
+
+/* ---------- meetings and tenants on an assignment ---------- */
+const NUM2 = new Set(["hours"]);
+const childTimers = new Map();
+async function childEdit(kind, id, field, raw, now) {
+  let val = raw;
+  if (field === "granted") val = raw === "true";
+  else if (NUM2.has(field)) val = +String(raw).replace(",", ".") || 0;
+  const arr = kind === "meeting" ? "meetings" : "tenants";
+  let row = null;
+  for (const a of Object.values(engs())) { const f = (a[arr] || []).find(x => x.id === id); if (f) { row = f; break; } }
+  if (!row) return;
+  const before = row[field]; row[field] = val;
+  const key = kind + id + field;
+  const send = async () => {
+    try {
+      if (kind === "meeting") await C.saveMeetingRow(id, { [field]: val });
+      else await C.saveTenant(id, { [field]: val });
+      setSync();
+      if (field === "granted" || field === "meet_date") route();
+    } catch (e) { row[field] = before; setSync("Not saved"); toast(e.message); route(); }
+  };
+  clearTimeout(childTimers.get(key)); setSync("Saving…");
+  if (now) await send(); else childTimers.set(key, setTimeout(send, 700));
+}
+
+/* Build everything a new assignment needs from its package. */
+async function seedFromPackage(a) {
+  const cat = CAT();
+  const want = M.catMeetings(a, cat);
+  for (const m of want) {
+    await C.addMeetingRow({ assignment_id: a.id, name: m.name, phase_name: m.phase_name,
+      hours: m.hours, meet_time_ist: m.meet_time_ist, attendees: m.attendees,
+      meet_date: m.suggested || null, ord: m.ord });
+  }
+  const pkg = (cat.packages || []).find(x => x.id === a.packageId);
+  const kinds = /Dev/.test(pkg?.tenants || "") ? ["Dev", "Test", "Prod"]
+    : /Test/.test(pkg?.tenants || "") ? ["Test", "Prod"] : ["Prod"];
+  for (let i = 0; i < kinds.length; i++)
+    await C.addTenant({ assignment_id: a.id, kind: kinds[i], name: "",
+      validation: "Non-validated", granted: false, end_date: a.pEnd || null, ord: i + 1 });
+  return want.length + kinds.length;
+}
+
+/* ---------- day totals, updated as you type ---------- */
+function updTotals(d, person) {
+  const r = M.rows(ents(), { person, from: d, to: d });
+  const all = [...document.querySelectorAll("[data-tot]")];
+  ["est", "act"].forEach(k => {
+    const want = d + "|" + person + "|" + k;
+    const el = all.find(x => x.getAttribute("data-tot") === want);
+    if (!el) return;
+    const v = M.sum(r, k);
+    el.textContent = (M.h(v) || 0) + " h";
+    if (k === "est") el.className = "pill " + (Math.abs(v - 8) < .01 ? "ok" : "bad");
+  });
+}
+
 /* ---------- catalogue editing ---------- */
 const NUMF = new Set(["weeks","benchling_hours","zifo_hours","max_hours_per_week",
                       "ord","start_week","end_week","hours","day_offset","week"]);
@@ -948,24 +1216,34 @@ function xlsx(name, sheets) {
   });
   XLSX.writeFile(wb, name); toast("Downloaded " + name);
 }
-function icsFor(a) {
-  if (!a.kickoff) { toast("Set a kickoff date first"); return; }
-  const [hh, mm] = KICKOFF_IST.split(":").map(Number);
-  const st = new Date(Date.UTC(+a.kickoff.slice(0, 4), +a.kickoff.slice(5, 7) - 1, +a.kickoff.slice(8, 10), hh - 5, mm - 30));
-  const en = new Date(st.getTime() + 60 * 60 * 1000);
+function icsFor(a, meet) {
+  const date = (meet && meet.meet_date) || a.kickoff;
+  if (!date) { toast("Set a date first"); return; }
+  const time = (meet && meet.meet_time_ist) || KICKOFF_IST;
+  const [hh, mm] = time.split(":").map(Number);
+  const st = new Date(Date.UTC(+date.slice(0, 4), +date.slice(5, 7) - 1, +date.slice(8, 10), hh - 5, mm - 30));
+  const en = new Date(st.getTime() + ((meet && +meet.hours) || 1) * 3600 * 1000);
   const z = d => d.toISOString().replace(/[-:]/g, "").slice(0, 15) + "Z";
   const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Initiatives-Z//Tracker//EN", "BEGIN:VEVENT",
-    `UID:${a.id}-kickoff@initiatives-z`, `DTSTAMP:${z(new Date())}`, `DTSTART:${z(st)}`, `DTEND:${z(en)}`,
-    `SUMMARY:${a.client} | ${a.pkg} | Kickoff`,
-    `DESCRIPTION:Kickoff for ${a.client}. Assignment ${a.id}.`, "END:VEVENT", "END:VCALENDAR"].join("\r\n");
-  download(`kickoff-${a.id}.ics`, new Blob([ics], { type: "text/calendar;charset=utf-8" }));
+    `UID:${a.id}-${(meet && meet.id) || "kickoff"}@initiatives-z`, `DTSTAMP:${z(new Date())}`, `DTSTART:${z(st)}`, `DTEND:${z(en)}`,
+    `SUMMARY:${a.client} | ${(meet && meet.name) || "Kickoff"}`,
+    `DESCRIPTION:${(meet && meet.name) || "Kickoff"} for ${a.client}. Assignment ${a.id}.`,
+    "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+  download(`${((meet && meet.name) || "kickoff").replace(/[^A-Za-z0-9]+/g, "-")}-${a.id}.ics`,
+    new Blob([ics], { type: "text/calendar;charset=utf-8" }));
 }
-function mailFor(a, which) {
-  const k = a.kickoff ? M.kickoffTimes(a.kickoff, a.tz, KICKOFF_IST) : { ist: "—", local: "—", tz: a.tz || "—" };
-  const v = { client: a.client, package: (TRACKS[a.pkg] || {}).label || a.pkg, owner: a.accountOwner || "there",
+function mailFor(a, which, meet) {
+  const date = (meet && meet.meet_date) || a.kickoff;
+  const time = (meet && meet.meet_time_ist) || KICKOFF_IST;
+  const k = date ? M.kickoffTimes(date, a.tz, time) : { ist: "—", local: "—", tz: a.tz || "—", localDay: "" };
+  const v = { client: a.client, package: pkgName(a.packageId), owner: a.accountOwner || "there",
     aStart: a.aStart ? M.fd(a.aStart) : "—", aEnd: a.aEnd ? M.fd(a.aEnd) : "—", pEnd: a.pEnd ? M.fd(a.pEnd) : "—",
     kickoffIst: k.ist, kickoffLocal: k.local, tz: k.tz, me: S.profile.name,
-    tenant: (a.access || {}).tenant || "[tenant name]", validation: (a.access || {}).validation || "Non-validated",
+    meeting: (meet && meet.name) || "Kickoff",
+    kickoffDate: date ? M.fdl(date) : "[date]",
+    kickoffDay: k.localDay ? ` (${k.localDay})` : "",
+    tenant: ((a.tenants || [])[0] || {}).name || "[tenant name]",
+    validation: ((a.tenants || [])[0] || {}).validation || "Non-validated",
     sfLink: a.sfLink || "[assignment link]" };
   const t = fillTemplate(which, v);
   const text = `Subject: ${t.subject}\n\n${t.body}`;
@@ -986,14 +1264,23 @@ $("app").addEventListener("input", e => {
       if ((v !== "" && isNaN(+v)) || +v < 0 || +v > 24) { t.style.outline = "2px solid var(--bad)"; return; }
       t.style.outline = ""; v = v === "" ? null : +v;
     }
-    const key = d.e, cur = ents()[key] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid, task: d.task, est: null, act: null, comment: "" };
-    C.queueEntry({ ...cur, [d.f]: v, task: d.task });
+    const key = d.e;
+    const cur = ents()[key] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid, task: "", est: null, act: null, comment: "" };
+    const nx = { ...cur, [d.f]: v };
+    if (d.f !== "task" && !nx.task) {
+      const row = t.closest("tr"), nm = row && row.querySelector('[data-f="task"]');
+      nx.task = nm ? nm.value : "";
+    }
+    C.queueEntry(nx);
+    updTotals(d.d, d.p);
     return;
   }
   if (!isAdmin()) return;
   if (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined) {
     catEdit(t, d); return;
   }
+  if (d.mr !== undefined) { childEdit("meeting", +d.mr, d.f, t.value); return; }
+  if (d.tn !== undefined) { childEdit("tenant",  +d.tn, d.f, t.value); return; }
   if (d.team !== undefined) { const c = cfg(), old = c.team[+d.team], nw = t.value.trim();
     if (!nw) return; c.team[+d.team] = nw;
     if (c.resIds && c.resIds[old] !== undefined && nw !== old) { c.resIds[nw] = c.resIds[old]; delete c.resIds[old]; }
@@ -1019,6 +1306,7 @@ $("app").addEventListener("change", async e => {
   if (id === "cPerson") { U.person = t.value; return route(); }
   if (id === "cWeek") { U.week = M.saturday(t.value || U.week); return route(); }
   if (id === "cRpType") { U.rpType = t.value; return route(); }
+  if (id === "cBllMode") { U.bllMode = t.value; return route(); }
   if (id === "cBllStart") { const c = cfg(); c.bllStart = M.monday(t.value); pushCfg(); return route(); }
   if (id === "cBllWeeks") { const c = cfg(); c.bllWeeks = Math.max(1, Math.min(104, +t.value || 34)); pushCfg(); return route(); }
   if (d.ac === "granted" || d.ac === "validation") {
@@ -1032,6 +1320,25 @@ $("app").addEventListener("change", async e => {
   if (isAdmin() && (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined)) {
     await catEdit(t, d, true); return;
   }
+  if (d.mr !== undefined) { await childEdit("meeting", +d.mr, d.f, t.value, true); return; }
+  if (d.tn !== undefined) { await childEdit("tenant",  +d.tn, d.f, t.value, true); return; }
+  if (d.shot !== undefined) {
+    const f = t.files && t.files[0]; if (!f) return;
+    if (f.size > 1.2e6) { toast("Please use an image under 1 MB"); return; }
+    const rd = new FileReader();
+    rd.onload = async () => { try { await C.saveTenant(+d.shot, { screenshot: rd.result });
+      toast("Screenshot attached"); route(); } catch (e) { toast(e.message); } };
+    rd.readAsDataURL(f); return;
+  }
+  if (t.id === "cDashPerson") { U.dashPerson = t.value; return route(); }
+  if (t.id === "fPkg") {
+    const p = (CAT().packages || []).find(x => x.id === t.value);
+    if (p) { const b = $("fBench"), z = $("fZifo"), w = $("fWeekly"), tm = $("fTmi");
+      if (b) b.value = M.h(p.benchling_hours) || 0; if (z) z.value = M.h(p.zifo_hours) || 0;
+      if (tm) tm.value = p.weekly_tmi ? "yes" : "no";
+      if (w && p.weeks) w.value = Math.round(p.zifo_hours / p.weeks * 100) / 100; }
+    return;
+  }
   if (d.uid && isAdmin()) {
     const u = usersOf()[d.uid]; if (!u) return;
     u[d.uf] = t.value;
@@ -1044,20 +1351,30 @@ $("app").addEventListener("submit", async e => {
   if (e.target.id !== "asgForm") return;
   e.preventDefault();
   const v = i => ($(i) ? $(i).value.trim() : "");
+  const multi = i => $(i) ? [...$(i).selectedOptions].map(o => o.value) : [];
   const id = v("fId") || "ASG-" + String(Date.now()).slice(-6);
+  const existing = engs()[id];
   const a = {
     id, client: v("fClient"), accountOwner: v("fOwner"), website: v("fWeb"), linkedin: v("fLi"),
-    tz: v("fTz"), person: v("fPerson"), type: v("fType"), pkg: v("fPkg"), project: v("fProject"),
-    aStart: v("fAStart"), aEnd: v("fAEnd"), pStart: v("fPStart"), pEnd: v("fPEnd"), kickoff: v("fKickoff"),
-    plannedH: +v("fPlanned") || 0, weeklyH: +v("fWeekly") || 0, sfLink: v("fSf"), billable: true,
-    access: (engs()[id] || {}).access || { granted: false, tenant: "", validation: "Non-validated", endDate: v("fPEnd") },
-    done: (engs()[id] || {}).done || {}
+    tz: v("fTz"), person: v("fPerson"), support: multi("fSupport"),
+    packageId: v("fPkg"), project: v("fProject"),
+    benchlingH: +v("fBench") || 0, zifoH: +v("fZifo") || 0,
+    weeklyTmi: v("fTmi") === "yes", weeklyH: +v("fWeekly") || 0,
+    aStart: v("fAStart"), aEnd: v("fAEnd"), pStart: v("fPStart"), pEnd: v("fPEnd"),
+    kickoff: v("fKickoff"), goLive: v("fGoLive"), sfLink: v("fSf"), billable: true,
+    done: (existing || {}).done || {},
+    meetings: (existing || {}).meetings || [], tenants: (existing || {}).tenants || [],
+    addons: (existing || {}).addons || []
   };
   if (!a.client || !a.aStart) { toast("Client name and assignment start date are required"); return; }
+  if (!a.kickoff || !a.goLive) { toast("Both the kickoff and go-live dates are needed"); return; }
   try {
     await C.saveAssignment(a);
-    const n = M.steps(a, M.today()).length;
-    toast(`Saved — ${n} checklist step${n === 1 ? "" : "s"} laid out`);
+    let extra = 0;
+    if (!existing) extra = await seedFromPackage(a);
+    await C.load();
+    const n = M.catSteps(engs()[id] || a, CAT(), M.today()).length;
+    toast(existing ? "Saved" : `Created — ${n} steps and ${extra} meetings and tenants added`);
     go("#/a/" + id);
   } catch (err) { toast(err.message); }
 });
@@ -1067,7 +1384,7 @@ $("app").addEventListener("click", async e => {
   if (open) return go("#/a/" + open.dataset.open);
   const tick = e.target.closest("[data-tick]");
   if (tick) {
-    const a = engs()[tick.dataset.id]; if (!a) return;
+    const a = engs()[tick.dataset.id]; if (!a || !canEditAsg(a)) return;
     const sid = tick.dataset.tick;
     (a.done ??= {});
     if (a.done[sid]) delete a.done[sid]; else a.done[sid] = { at: Date.now(), by: S.profile.name };
@@ -1084,6 +1401,54 @@ $("app").addEventListener("click", async e => {
   const b = e.target.closest("[data-act]"); if (!b) return;
   const act = b.dataset.act, a = engs()[b.dataset.id];
   if (act === "goDash") return go("#/dash");
+  if (act === "goCal") return go("#/cal");
+  if (act === "calWk") { U.calWeek = M.addDays(U.calWeek, +b.dataset.d); return route(); }
+  if (act === "calThis") { U.calWeek = M.monday(M.today()); return route(); }
+  if (act === "rowHide") {
+    const k = allocKey(b.dataset.d, b.dataset.p);
+    (hiddenRows()[k] ??= []).push(b.dataset.row); return route();
+  }
+  if (act === "rowShowAll") { delete hiddenRows()[allocKey(b.dataset.d, b.dataset.p)]; return route(); }
+  if (act === "mtAddRow") {
+    const a = engs()[b.dataset.id]; if (!a) return;
+    try { await C.addMeetingRow({ assignment_id: a.id, name: "New meeting", hours: 1,
+      meet_time_ist: "09:00", ord: (a.meetings || []).length + 1 }); route(); }
+    catch (e) { toast(e.message); } return;
+  }
+  if (act === "mtFromPkg") {
+    const a = engs()[b.dataset.id]; if (!a) return;
+    const have = new Set((a.meetings || []).map(m => m.name));
+    const want = M.catMeetings(a, CAT()).filter(m => !have.has(m.name));
+    if (!want.length) { toast("Every meeting this package expects is already here"); return; }
+    try { for (const m of want) await C.addMeetingRow({ assignment_id: a.id, name: m.name,
+      phase_name: m.phase_name, hours: m.hours, meet_time_ist: m.meet_time_ist,
+      attendees: m.attendees, meet_date: m.suggested || null, ord: m.ord });
+      route(); toast(`Added ${want.length} meeting(s) — set their dates`); }
+    catch (e) { toast(e.message); } return;
+  }
+  if (act === "mtDrop") { if (!confirm("Remove this meeting?")) return;
+    try { await C.dropMeetingRow(+b.dataset.mid); route(); } catch (e) { toast(e.message); } return; }
+  if (act === "tnAdd") {
+    const a = engs()[b.dataset.id]; if (!a) return;
+    try { await C.addTenant({ assignment_id: a.id, kind: "Prod", validation: "Non-validated",
+      granted: false, end_date: a.pEnd || null, ord: (a.tenants || []).length + 1 }); route(); }
+    catch (e) { toast(e.message); } return;
+  }
+  if (act === "tnDrop") { if (!confirm("Remove this tenant?")) return;
+    try { await C.dropTenant(+b.dataset.tid); route(); } catch (e) { toast(e.message); } return; }
+  if (act === "adAdd") { try { await C.addAssignmentAddon(b.dataset.id, b.dataset.add);
+    await C.load(); route(); toast("Add-on attached — its phases are now in the schedule"); }
+    catch (e) { toast(e.message); } return; }
+  if (act === "adDrop") { try { await C.dropAssignmentAddon(b.dataset.id, b.dataset.add);
+    await C.load(); route(); } catch (e) { toast(e.message); } return; }
+  if (act === "mtIcs") {
+    const a = engs()[b.dataset.id]; const m = (a.meetings || []).find(x => x.id === +b.dataset.mid);
+    if (a && m) icsFor(a, m); return;
+  }
+  if (act === "mtMail") {
+    const a = engs()[b.dataset.id]; const m = (a.meetings || []).find(x => x.id === +b.dataset.mid);
+    if (a && m) mailFor(a, "kickoff", m); return;
+  }
   if (act === "goNew") return go("#/new");
   if (act === "goAlloc") return go("#/alloc");
   if (act === "editAsg") { $("app").innerHTML = vNew(engs()[b.dataset.id]); return; }
@@ -1108,7 +1473,36 @@ $("app").addEventListener("click", async e => {
     const person = isAdmin() ? (U.person === "__all" ? (cfg().team || [])[0] : U.person) : myName();
     return downloadCsv(`Timecard_${person}_${U.week}.csv`, [SF_HEAD, ...sfRows(person, U.week)]);
   }
-  if (act === "xlsxBll") return xlsx("BLL_Tracker.xlsx", buildReport("project"));
+  if (act === "xlsxBll") {
+    const people = isAdmin() ? (cfg().team || []) : [myName()];
+    const bill = U.bllMode === "billable";
+    const sheets = people.filter(Boolean).map(p => {
+      const { W, cell, list } = bllFor(p, bill);
+      const aoa = [[`${p} — ${bill ? "billable" : "logged"} hours`], [],
+        ["Assignment", "Package", "Planned h", ...W.map(M.fd), "Total", "Remaining"]];
+      list.forEach(a => { const v = W.map(w => +(cell[a.id + "|" + w] || 0).toFixed(2));
+        const tot = +v.reduce((x, y) => x + y, 0).toFixed(2), pl = +a.zifoH || 0;
+        aoa.push([a.client || a.id, pkgName(a.packageId), pl || "", ...v.map(x => x || ""), tot, pl ? +(pl - tot).toFixed(2) : ""]); });
+      aoa.push(["Weekly total", "", "", ...W.map(w => +list.reduce((n, a) => n + (cell[a.id + "|" + w] || 0), 0).toFixed(2)), "", ""]);
+      return [("BLL " + p).slice(0, 31), aoa];
+    });
+    return xlsx("BLL_Tracker.xlsx", sheets.length ? sheets : [["BLL", [["No data"]]]]);
+  }
+  if (act === "xlsxSf") {
+    const people = isAdmin() ? (cfg().team || []) : [myName()];
+    const sheets = people.filter(Boolean).map(p => {
+      const { days, by, notes } = sfData(p, U.week);
+      const aoa = [[`${p} — week ending ${U.week}`], [],
+        ["Project / Assignment", "Assignment ID", ...days.map(M.fdl), "Sum", "Notes"]];
+      Object.entries(by).forEach(([aid, v]) => { const a = engs()[aid] || {};
+        aoa.push([a.client || aid, a.sfId || "", ...v.map(x => +x.toFixed(2)),
+          +v.reduce((x, y) => x + y, 0).toFixed(2), (notes[aid] || []).join("; ")]); });
+      return [("SF " + p).slice(0, 31), aoa];
+    });
+    sheets.push(["Timecard import", [SF_HEAD, ...(isAdmin() ? (cfg().team || []) : [myName()])
+      .filter(Boolean).flatMap(p => sfRows(p, U.week))]]);
+    return xlsx("Salesforce_Timecards.xlsx", sheets);
+  }
   if (act === "exportDash") return xlsx(`Dashboard_${U.from}_${U.to}.xlsx`, buildReport("analysis"));
   if (act === "rpXlsx") return xlsx(`${U.rpType}_${U.from}_${U.to}.xlsx`, buildReport(U.rpType));
   if (act === "rpCsv") { const s = buildReport(U.rpType)[0]; if (s) downloadCsv(`${U.rpType}_${U.from}_${U.to}.csv`, s[1]); return; }
@@ -1204,4 +1598,3 @@ $("app").addEventListener("click", async e => {
 document.title = APP_NAME + " · " + ORG_LABEL;
 C.restore();
 boot();
-
