@@ -141,11 +141,138 @@ export function analyse(db, from, to, person = "__all") {
 
 export function assignmentStatus(a, entries) {
   const logged = sum(rows(entries, { aid: a.id }), "act");
-  const planned = +a.plannedH || 0;
+  const planned = +a.zifoH || +a.plannedH || 0;
   const pct = planned ? logged / planned : 0;
   let state = "Not started";
   if (pct > 1) state = "Over budget";
   else if (pct >= 0.9) state = "At risk";
   else if (logged > 0) state = "On track";
   return { logged, planned, pct: Math.round(pct * 100), state };
+}
+
+/* =====================================================================
+   Catalogue-driven schedules.  An assignment's steps, phases and
+   meetings come from the live package catalogue, so admin edits in the
+   Packages page reach every assignment created afterwards.
+   ===================================================================== */
+export function anchorFor(a, anchor) {
+  switch (anchor) {
+    case "Project start": return a.pStart || a.aStart;
+    case "Project end":   return a.pEnd || a.aEnd || a.aStart;
+    case "Kickoff":       return a.kickoff || a.aStart;
+    case "Go-live":       return a.goLive || a.pEnd || a.aEnd || a.aStart;
+    default:              return a.aStart;
+  }
+}
+
+/* Every task of an assignment, dated from its package. */
+export function catSteps(a, cat, now) {
+  if (!cat || !a || !a.packageId) return [];
+  const nowD = now || today();
+  const ids = [a.packageId, ...(a.addons || [])];
+  const granted = (a.tenants || []).some(t => t.granted);
+  const out = [];
+  ids.forEach(pid => {
+    const phases = (cat.phases || []).filter(p => p.package_id === pid)
+      .sort((x, y) => (x.ord || 0) - (y.ord || 0));
+    const tasks = (cat.tasks || []).filter(t => t.package_id === pid);
+    phases.forEach(ph => {
+      const base = anchorFor(a, ph.anchor);
+      if (!base) return;
+      const wk = addDays(base, (ph.start_week || 0) * 7);
+      tasks.filter(t => t.phase_name === ph.name)
+        .sort((x, y) => (x.ord || 0) - (y.ord || 0))
+        .forEach(t => {
+          const due = nextWorkday(addDays(wk, t.day_offset || 0));
+          const locked = !!t.gated && !granted;
+          const done = !!(a.done && a.done[String(t.id)]);
+          out.push({
+            id: String(t.id), pkg: pid, phase: ph.name, phaseOrd: ph.ord || 0,
+            title: t.name, owner: t.owner, est: +t.hours || 0,
+            billable: t.billable !== false, inAllocation: t.in_allocation !== false,
+            email: t.email_template || "", anchor: ph.anchor,
+            due, locked, done,
+            overdue: !done && !locked && due < nowD,
+            dueToday: !done && !locked && due === nowD,
+            soon: !done && !locked && due > nowD && due <= addDays(nowD, 7)
+          });
+        });
+    });
+  });
+  return out.sort((x, y) => x.due.localeCompare(y.due) || x.phaseOrd - y.phaseOrd);
+}
+
+export function catPhases(a, cat, now) {
+  const steps = catSteps(a, cat, now);
+  const seen = new Map();
+  steps.forEach(s => {
+    const k = s.pkg + "|" + s.phase;
+    if (!seen.has(k)) seen.set(k, { pkg: s.pkg, name: s.phase, ord: s.phaseOrd, items: [] });
+    seen.get(k).items.push(s);
+  });
+  return [...seen.values()].sort((x, y) => x.ord - y.ord).map(p => ({
+    ...p, done: p.items.filter(i => i.done).length, total: p.items.length,
+    allLocked: p.items.length > 0 && p.items.every(i => i.locked)
+  }));
+}
+
+export function catProgress(a, cat, now) {
+  const s = catSteps(a, cat, now);
+  const done = s.filter(x => x.done).length;
+  return { done, total: s.length, pct: s.length ? Math.round(done / s.length * 100) : 0,
+           overdue: s.filter(x => x.overdue).length, locked: s.filter(x => x.locked).length,
+           plannedH: Math.round(s.reduce((n, x) => n + x.est, 0) * 100) / 100 };
+}
+export function catNext(a, cat, now) {
+  return catSteps(a, cat, now).find(x => !x.done && !x.locked) || null;
+}
+
+/* The meetings a package expects, as starting rows for a new assignment. */
+export function catMeetings(a, cat) {
+  if (!cat || !a.packageId) return [];
+  const ids = [a.packageId, ...(a.addons || [])];
+  const out = [];
+  ids.forEach(pid => {
+    (cat.meetings || []).filter(m => m.package_id === pid).forEach(m => {
+      const ph = (cat.phases || []).find(p => p.package_id === pid && p.name === m.phase_name);
+      const base = anchorFor(a, ph ? ph.anchor : "Project start");
+      out.push({ name: m.name, phase_name: m.phase_name, hours: +m.hours || 1,
+        meet_time_ist: m.default_time_ist || "09:00", attendees: m.attendees || "",
+        suggested: base ? nextWorkday(addDays(base, (m.week || 0) * 7)) : null, ord: out.length + 1 });
+    });
+  });
+  return out;
+}
+
+/* Everything that should be chased, in one list. */
+export function attention(db, cat, person, now) {
+  const nowD = now || today();
+  const out = [];
+  const mine = Object.values(db.engagements || {}).filter(a =>
+    a.id !== "INTERNAL" && (!person || a.person === person || (a.support || []).includes(person)));
+  mine.forEach(a => {
+    catSteps(a, cat, nowD).forEach(s => {
+      if (s.overdue) out.push({ kind: "bad", sort: 0, text: `${s.title} — ${Math.round((P(nowD) - P(s.due)) / 864e5)} days late`,
+        who: a.client, aid: a.id, when: s.due, hours: s.est });
+      else if (s.dueToday) out.push({ kind: "warn", sort: 1, text: `${s.title} — due today`, who: a.client, aid: a.id, when: s.due, hours: s.est });
+    });
+    (a.meetings || []).filter(m => !m.meet_date).forEach(m =>
+      out.push({ kind: "warn", sort: 2, text: `${m.name} — no date set yet`, who: a.client, aid: a.id, when: "", hours: m.hours }));
+    const soon = d => d && d >= nowD && d <= addDays(nowD, 7);
+    if (soon(a.aStart)) out.push({ kind: "info", sort: 3, text: `Assignment starts ${fdl(a.aStart)}`, who: a.client, aid: a.id, when: a.aStart });
+    if (soon(a.aEnd))   out.push({ kind: "info", sort: 3, text: `Assignment ends ${fdl(a.aEnd)}`, who: a.client, aid: a.id, when: a.aEnd });
+    if (soon(a.pEnd))   out.push({ kind: "info", sort: 3, text: `Project ends ${fdl(a.pEnd)}`, who: a.client, aid: a.id, when: a.pEnd });
+    const st = assignmentStatus(a, db.entries || {});
+    if (st.planned && st.pct >= 90) out.push({ kind: st.pct > 100 ? "bad" : "warn", sort: 4,
+      text: `${st.pct}% of planned hours used`, who: a.client, aid: a.id, when: "", hours: st.logged });
+  });
+  const days = workdays(addDays(nowD, -6), nowD);
+  (person ? [person] : (db.cfg?.team || [])).forEach(p => {
+    days.forEach(d => {
+      const est = sum(rows(db.entries || {}, { person: p, from: d, to: d }), "est");
+      if (est > 0 && Math.abs(est - 8) > 0.01)
+        out.push({ kind: "warn", sort: 5, text: `${fdl(d)} adds up to ${h(est)} h, not 8`, who: p, aid: "", when: d });
+    });
+  });
+  return out.sort((a, b) => a.sort - b.sort || String(a.when).localeCompare(String(b.when)));
 }
