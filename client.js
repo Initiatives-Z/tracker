@@ -107,17 +107,21 @@ export async function load() {
   PROFILE = (mine && mine[0]) || null;
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
 
-  const [cfgRows, asg, ent, profs, meets, tens, adds] = await Promise.all([
+  const [cfgRows, asg, ent, profs, meets, tens, adds, steps, taskCat, hid] = await Promise.all([
     sel("config", "select=v&k=eq.cfg"),
     sel("assignments", "select=*"),
-    sel("entries", "select=*"),
+    sel("entries", `select=*&entry_date=gte.${entriesFrom()}`),
     sel("profiles", "select=*"),
     sel("assignment_meetings", "select=*&order=assignment_id,ord"),
-    sel("assignment_tenants", "select=*&order=assignment_id,ord"),
-    sel("assignment_addons", "select=*")
+    sel("assignment_tenants",
+      "select=id,assignment_id,kind,name,validation,granted,link,end_date,ord&order=assignment_id,ord"),
+    sel("assignment_addons", "select=*"),
+    sel("assignment_steps", "select=*"),
+    sel("task_catalogue", "select=*&active=is.true&order=kind,ord"),
+    sel("allocation_hidden", "select=*")
   ]);
   const engagements = {};
-  for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person,
+  for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person, deleted: !!a.deleted,
     ownerId: a.owner_id, support: a.support || [], packageId: a.package_id,
     meetings: [], tenants: [], addons: [] };
   const asDay0 = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
@@ -125,6 +129,9 @@ export async function load() {
     engagements[m.assignment_id].meetings.push({ ...m, meet_date: asDay0(m.meet_date) || null });
   for (const t of tens)  if (engagements[t.assignment_id]) engagements[t.assignment_id].tenants.push(t);
   for (const x of adds)  if (engagements[x.assignment_id]) engagements[x.assignment_id].addons.push(x.addon_id);
+  for (const a of Object.values(engagements)) a.done = {};
+  for (const st of steps) if (engagements[st.assignment_id])
+    engagements[st.assignment_id].done[st.step_id] = { at: st.done_at, by: st.done_by };
   // A date column can arrive as a string or a Date depending on the driver;
   // everything downstream expects YYYY-MM-DD.
   const asDay = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10)
@@ -135,7 +142,10 @@ export async function load() {
     comment: e.comment, updatedAt: e.updated_at, updatedBy: e.updated_by };
   const users = {};
   for (const p of profs) users[p.id] = p;
-  cache = { cfg: (cfgRows[0] && cfgRows[0].v) || null, engagements, entries, users };
+  const hidden = {};
+  for (const x of hid) (hidden[`${x.person}|${String(x.day).slice(0, 10)}`] ??= []).push(x.row_key);
+  cache = { cfg: (cfgRows[0] && cfgRows[0].v) || null, engagements, entries, users,
+            tasks: taskCat || [], hidden };
   return cache;
 }
 
@@ -148,7 +158,7 @@ export const saveConfig = cfg => work(async () => {
   await upsert("config", [{ k: "cfg", v: cfg }]); cache.cfg = cfg;
 });
 export const saveAssignment = a => work(async () => {
-  const { id, person, meetings, tenants, addons, ownerId, packageId, ...data } = a;
+  const { id, person, meetings, tenants, addons, ownerId, packageId, deleted, done, ...data } = a;
   await upsert("assignments", [{ id, person: person || "", package_id: packageId || null,
     owner_id: ownerId || (SESSION && SESSION.user && SESSION.user.id) || null,
     support: a.support || [], data: { ...data, id, person } }]);
@@ -162,9 +172,11 @@ export const patchAssignment = (id, patch) => work(async () => {
     headers: head({ Prefer: "return=minimal" }), body: JSON.stringify({ data: next, person: next.person || "" }) });
   cache.engagements[id] = next; return next;
 });
+/* Hidden rather than destroyed, so its hours stay visible in BLL and reports. */
 export const deleteAssignment = id => work(async () => {
-  await go(`${REST}/assignments?id=eq.${encodeURIComponent(id)}`, { method: "DELETE", headers: head() });
-  delete cache.engagements[id];
+  await go(`${REST}/assignments?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
+    headers: head({ Prefer: "return=minimal" }), body: JSON.stringify({ deleted: true }) });
+  const a = cache.engagements[id]; if (a) a.deleted = true;
 });
 export const updateProfile = (id, patch) => work(async () => {
   await go(`${REST}/profiles?id=eq.${encodeURIComponent(id)}`, { method: "PATCH",
@@ -184,7 +196,7 @@ const rowOf = e => ({ id: `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`,
 /* Hours are typed quickly, so they are batched for a moment then sent together. */
 export function queueEntry(e) {
   const key = `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`;
-  const empty = !(+e.est) && !(+e.act) && !String(e.comment || "").trim();
+  const empty = !(+e.est) && !(+e.act) && !String(e.comment || "").trim() && !e.renamed;
   if (empty) delete cache.entries[key]; else cache.entries[key] = { ...e };
   pendingRows.set(key, { e, empty });
   clearTimeout(timer);
@@ -231,6 +243,52 @@ async function doFlush() {
   } finally { busy--; }
 }
 
+
+/* How far back to fetch hours. Keeps a long refresh from growing without end. */
+function entriesFrom() {
+  const cfg = cache && cache.cfg;
+  const back = new Date(Date.now() - 400 * 864e5).toISOString().slice(0, 10);
+  const start = (cfg && cfg.bllStart) || back;
+  return start < back ? start : back;
+}
+
+/* ---------- a checklist tick is its own row, so two cannot collide ---------- */
+export const tickStep = (aid, stepId, who) => work(async () => {
+  await go(`${REST}/assignment_steps`, { method: "POST",
+    headers: head({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+    body: JSON.stringify([{ assignment_id: aid, step_id: stepId, done_by: who || "" }]) });
+  const a = cache.engagements[aid]; if (a) (a.done ??= {})[stepId] = { at: Date.now(), by: who };
+});
+export const untickStep = (aid, stepId) => work(async () => {
+  await go(`${REST}/assignment_steps?assignment_id=eq.${encodeURIComponent(aid)}&step_id=eq.${encodeURIComponent(stepId)}`,
+    { method: "DELETE", headers: head() });
+  const a = cache.engagements[aid]; if (a && a.done) delete a.done[stepId];
+});
+
+/* ---------- a row hidden for one day, remembered for everyone ---------- */
+export const hideRow = (person, day, rowKey, who) => work(async () => {
+  await go(`${REST}/allocation_hidden`, { method: "POST",
+    headers: head({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+    body: JSON.stringify([{ person, day, row_key: rowKey, hidden_by: who || "" }]) });
+  (cache.hidden[`${person}|${day}`] ??= []).push(rowKey);
+});
+export const showRows = (person, day) => work(async () => {
+  await go(`${REST}/allocation_hidden?person=eq.${encodeURIComponent(person)}&day=eq.${day}`,
+    { method: "DELETE", headers: head() });
+  delete cache.hidden[`${person}|${day}`];
+});
+
+/* ---------- one tenant's screenshot, fetched only when asked for ---------- */
+export const tenantShot = async id => {
+  const r = await sel("assignment_tenants", `select=screenshot&id=eq.${id}`);
+  return (r[0] || {}).screenshot || "";
+};
+
+/* ---------- the task list behind the Allocation dropdowns ---------- */
+export const taskList = () => (cache && cache.tasks) || [];
+export const saveTaskRow = (id, patch) => rowUpdate("task_catalogue", id, patch);
+export const addTaskRow  = row => rowInsert("task_catalogue", row);
+export const dropTaskRow = id => rowDelete("task_catalogue", id);
 
 /* ---------- meetings, tenants and add-ons on an assignment ---------- */
 const childAdd = (table, row, key, arr) => work(async () => {
