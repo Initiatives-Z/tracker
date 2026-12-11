@@ -112,7 +112,7 @@ export async function load() {
   PROFILE = (mine && mine[0]) || null;
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
 
-  const [cfgRows, asg, ent, profs, meets, tens, adds, steps, taskCat, hid] = await Promise.all([
+  const [cfgRows, asg, ent, profs, meets, tens, adds, steps, extraTasks, taskCat, hid] = await Promise.all([
     sel("config", "select=v&k=eq.cfg"),
     sel("assignments", "select=*"),
     sel("entries", `select=*&entry_date=gte.${entriesFrom()}`),
@@ -122,6 +122,7 @@ export async function load() {
       "select=id,assignment_id,kind,name,validation,granted,link,end_date,ord&order=assignment_id,ord"),
     sel("assignment_addons", "select=*"),
     sel("assignment_steps", "select=*"),
+    sel("assignment_tasks", "select=*&order=assignment_id,ord"),
     sel("task_catalogue", "select=*&active=is.true&order=kind,ord"),
     sel("allocation_hidden", "select=*")
   ]);
@@ -135,7 +136,9 @@ export async function load() {
     engagements[m.assignment_id].meetings.push({ ...m, meet_date: asDay0(m.meet_date) || null });
   for (const t of tens)  if (engagements[t.assignment_id]) engagements[t.assignment_id].tenants.push(t);
   for (const x of adds)  if (engagements[x.assignment_id]) engagements[x.assignment_id].addons.push(x.addon_id);
-  for (const a of Object.values(engagements)) a.done = {};
+  for (const a of Object.values(engagements)) { a.done = {}; a.extraTasks = []; }
+  for (const x of extraTasks) if (engagements[x.assignment_id])
+    engagements[x.assignment_id].extraTasks.push(x);
   for (const st of steps) if (engagements[st.assignment_id])
     engagements[st.assignment_id].done[st.step_id] = { at: st.done_at, by: st.done_by };
   // A date column can arrive as a string or a Date depending on the driver;
@@ -164,7 +167,8 @@ export const saveConfig = cfg => work(async () => {
   await upsert("config", [{ k: "cfg", v: cfg }]); cache.cfg = cfg;
 });
 export const saveAssignment = a => work(async () => {
-  const { id, person, meetings, tenants, addons, ownerId, packageId, deleted, done, kind, ...data } = a;
+  const { id, person, meetings, tenants, addons, ownerId, packageId, deleted, done, kind,
+          extraTasks, ...data } = a;
   await upsert("assignments", [{ id, person: person || "", package_id: packageId || null,
     kind: kind || "BFS",
     owner_id: ownerId || (SESSION && SESSION.user && SESSION.user.id) || null,
@@ -319,6 +323,10 @@ const childDrop = (table, id, arr) => work(async () => {
   for (const a of Object.values(cache.engagements))
     if (a[arr]) a[arr] = a[arr].filter(x => x.id !== id);
 });
+
+export const addExtraTask  = row => childAdd("assignment_tasks", row, "id", "extraTasks");
+export const saveExtraTask = (id, p) => childSave("assignment_tasks", id, p, "extraTasks");
+export const dropExtraTask = id => childDrop("assignment_tasks", id, "extraTasks");
 
 export const addMeetingRow  = row => childAdd("assignment_meetings", row, "id", "meetings");
 export const saveMeetingRow = (id, p) => childSave("assignment_meetings", id, p, "meetings");
