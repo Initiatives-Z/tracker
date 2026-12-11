@@ -103,6 +103,11 @@ const sel = (table, query = "select=*") => go(`${REST}/${table}?${query}`, { hea
 
 export async function load() {
   const uid = SESSION && SESSION.user && SESSION.user.id;
+  if (!uid) {                                   // signed out: nothing to load
+    PROFILE = null;
+    cache = { cfg: null, engagements: {}, entries: {}, users: {}, tasks: [], hidden: {} };
+    return cache;
+  }
   const mine = await sel("profiles", `select=*&id=eq.${uid}`);
   PROFILE = (mine && mine[0]) || null;
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
@@ -122,6 +127,7 @@ export async function load() {
   ]);
   const engagements = {};
   for (const a of asg) engagements[a.id] = { ...a.data, id: a.id, person: a.person, deleted: !!a.deleted,
+    kind: a.kind || "BFS",
     ownerId: a.owner_id, support: a.support || [], packageId: a.package_id,
     meetings: [], tenants: [], addons: [] };
   const asDay0 = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
@@ -158,8 +164,9 @@ export const saveConfig = cfg => work(async () => {
   await upsert("config", [{ k: "cfg", v: cfg }]); cache.cfg = cfg;
 });
 export const saveAssignment = a => work(async () => {
-  const { id, person, meetings, tenants, addons, ownerId, packageId, deleted, done, ...data } = a;
+  const { id, person, meetings, tenants, addons, ownerId, packageId, deleted, done, kind, ...data } = a;
   await upsert("assignments", [{ id, person: person || "", package_id: packageId || null,
+    kind: kind || "BFS",
     owner_id: ownerId || (SESSION && SESSION.user && SESSION.user.id) || null,
     support: a.support || [], data: { ...data, id, person } }]);
   cache.engagements[id] = { ...a, meetings: meetings || [], tenants: tenants || [], addons: addons || [] };
