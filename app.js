@@ -114,14 +114,14 @@ const TABS = [
   ["sf",     "Salesforce",   "all"],
   ["prima",  "Prima",        "admin"],
   ["reports","Reports",      "admin"],
-  ["pkgs",   "Packages",     "admin"],
+  ["pkgs",   "Work types",   "admin"],
   ["tasks",  "Tasks",        "admin"],
   ["setup",  "Setup",        "admin"],
   ["users",  "Users",        "admin"]
 ];
 const tabs = () => TABS.filter(t => t[2] === "all" || isAdmin());
 const U = { from: M.monday(M.today()), to: M.addDays(M.monday(M.today()), 4),
-            person: "__all", week: M.saturday(M.today()), rpType: "analysis", bllMode: "logged", calWeek: M.monday(M.today()), dashPerson: "" };
+            person: "__all", week: M.saturday(M.today()), rpType: "analysis", bllMode: "logged", newKind: "BFS", calWeek: M.monday(M.today()), dashPerson: "" };
 
 const typing = () => {
   const a = document.activeElement;
@@ -136,7 +136,13 @@ function softRoute() {                 // background refresh: wait for the typis
   if (typing()) { pendingRedraw = true; return; }
   route();
 }
-function route() {                     // explicit action: always redraw
+let keepScroll = false;
+function route() {
+  const y = keepScroll ? window.scrollY : 0;
+  routeInner();
+  if (keepScroll) { window.scrollTo(0, y); keepScroll = false; }
+}
+function routeInner() {                     // explicit action: always redraw
   if (!S.profile || !S.profile.active) return;
   const parts = (location.hash || "#/dash").slice(2).split("/");
   let view = parts[0] || "dash", id = parts[1] || "";
@@ -159,10 +165,15 @@ const personOpts = (sel, all) => (all ? `<option value="__all"${sel === "__all" 
   + (cfg().team || []).map(p => `<option${p === sel ? " selected" : ""}>${esc(p)}</option>`).join("");
 const viewPerson = () => isAdmin() ? (U.dashPerson || myName() || (cfg().team || [])[0] || "") : myName();
 const clientEngs = p => Object.values(engs()).filter(a =>
+  a.id !== "INTERNAL" && !a.deleted && kindOf(a) !== "Internal" &&
+  (!p || a.person === p || (a.support || []).includes(p)));
+const allEngs = p => Object.values(engs()).filter(a =>
   a.id !== "INTERNAL" && !a.deleted && (!p || a.person === p || (a.support || []).includes(p)));
 const liveEngs = () => Object.values(engs()).filter(a => !a.deleted);
 const myEngs = () => clientEngs(viewPerson());
-const INTERNAL = () => engs()["INTERNAL"];
+const INTERNAL = () => Object.values(engs()).find(a =>
+  !a.deleted && (a.kind === "Internal" || a.id === "INTERNAL"));
+const kindOf = a => a.kind || (a.id === "INTERNAL" ? "Internal" : "BFS");
 
 function rangeControls() {
   return `<div class="controls">
@@ -185,7 +196,8 @@ function vDash() {
   const est = M.sum(mine, "est"), act = M.sum(mine, "act");
   const days = M.workdays(wkFrom, wkTo);
   const target = 8 * days.length;
-  const intRows = mine.filter(e => e.aid === "INTERNAL");
+  const intIds = new Set(Object.values(engs()).filter(a => kindOf(a) === "Internal").map(a => a.id));
+  const intRows = mine.filter(e => intIds.has(e.aid));
   const intBy = {};
   intRows.forEach(e => { intBy[e.task || "Internal"] = (intBy[e.task || "Internal"] || 0) + (+e.est || 0); });
 
@@ -231,9 +243,9 @@ function vDash() {
           ${unset ? pill("warn", unset + " meeting" + (unset > 1 ? "s" : "") + " unscheduled") : ""}</div></div>
       <div style="display:flex;align-items:center">
         <div class="right">
-          <div class="pct">${M.h(st.logged) || 0} of ${M.h(a.zifoH ?? st.planned) || 0} h</div>
+          <div class="pct">${M.h(st.logged) || 0} of ${M.h(showZifo() ? (a.zifoH ?? st.planned) : (a.benchlingH || a.zifoH || st.planned)) || 0} h</div>
           <div class="meter" style="margin-top:6px"><i style="width:${Math.min(100, st.pct)}%;background:${st.pct > 100 ? "var(--bad)" : st.pct >= 90 ? "var(--warn)" : "var(--green)"}"></i></div>
-          <div class="meta" style="margin-top:5px">${pr.done} / ${pr.total} steps${a.benchlingH ? ` · ${M.h(a.benchlingH)} h Benchling` : ""}</div></div>
+          <div class="meta" style="margin-top:5px">${pr.done} / ${pr.total} steps</div></div>
         <span class="chev" aria-hidden="true">›</span></div></button>`;
   }).join("") : `<div class="card" style="border:0">No assignments yet. Create one to generate its checklist.</div>`}</div>
 
@@ -358,8 +370,8 @@ function vAssignment(id) {
       <button class="btn pri" data-act="goAlloc">Log hours</button></div></div>
 
   <div class="grid g4" style="margin-top:18px">
-    <div class="card stat accent"><b>${M.h(a.zifoH) || 0} h</b><span>Zifo planned — drives BLL and Salesforce</span></div>
-    <div class="card stat"><b>${M.h(a.benchlingH) || 0} h</b><span>Benchling — the client commitment</span></div>
+    ${showZifo() ? `<div class="card stat accent"><b>${M.h(a.zifoH) || 0} h</b><span>Zifo planned — drives BLL and Salesforce</span></div>` : ""}
+    <div class="card stat${showZifo() ? "" : " accent"}"><b>${M.h(a.benchlingH) || 0} h</b><span>Benchling — the planned commitment</span></div>
     <div class="card stat ${st.pct > 100 ? "bad" : st.pct >= 90 ? "warn" : "good"}"><b>${M.h(st.logged) || 0} h</b>
       <span>logged · ${st.pct}% of Zifo hours</span></div>
     <div class="card stat"><b>${pr.done} / ${pr.total}</b><span>steps done${pr.overdue ? ` · ${pr.overdue} overdue` : ""}</span></div>
@@ -425,7 +437,8 @@ function vAssignment(id) {
 /* ===================== new / edit assignment ===================== */
 function vNew(edit) {
   const a = edit || {}, cat = CAT();
-  const base = (cat.packages || []).filter(p => !p.is_addon);
+  const kind = U.newKind || a.kind || "BFS";
+  const base = pkgsFor(kind);
   const tzs = ["Asia/Kolkata", "Europe/London", "America/New_York", "America/Chicago",
                "America/Denver", "America/Los_Angeles", "Europe/Zurich", "Australia/Sydney", "Asia/Singapore"];
   const sel = a.packageId || (base[0] || {}).id || "";
@@ -436,12 +449,21 @@ function vNew(edit) {
   <form id="asgForm">
   <input type="hidden" id="fId" value="${esc(a.id || "")}">
 
+  <fieldset><legend>What kind of assignment</legend>
+    <div class="controls" style="margin:0">
+      ${KINDS.map(k => `<button class="btn${kind === k ? " pri" : ""}" type="button" data-nkind="${k}">${k}</button>`).join("")}
+      <span class="muted" style="align-self:center;margin-left:8px">${base.length} package${base.length === 1 ? "" : "s"} for ${esc(kind)}</span>
+    </div>
+    <p class="note">BFS and BES are client work. Internal covers everything that is not billed to a client.</p>
+  </fieldset>
+
   <fieldset><legend>Service package</legend><div class="fgrid">
     <label class="f wide">Package<select id="fPkg">${base.map(x =>
       `<option value="${esc(x.id)}"${x.id === sel ? " selected" : ""}>${esc(x.name)} — ${M.h(x.benchling_hours)} h Benchling / ${M.h(x.zifo_hours)} h Zifo · ${x.weeks} weeks</option>`).join("")
       || `<option value="">No packages — ask an administrator</option>`}</select></label>
     <label class="f">Benchling hours<input class="n" id="fBench" value="${esc(M.h(a.benchlingH ?? p.benchling_hours) || "")}"></label>
-    <label class="f">Zifo hours<input class="n" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || "")}"></label>
+    ${showZifo() ? `<label class="f">Zifo hours<input class="n" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || "")}"></label>`
+      : `<input type="hidden" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || 0)}">`}
     <label class="f">Weekly TMI<select id="fTmi">
       <option value="no"${a.weeklyTmi ? "" : " selected"}>No</option>
       <option value="yes"${a.weeklyTmi ? " selected" : ""}>Yes — holds the whole week</option></select></label>
@@ -453,8 +475,9 @@ function vNew(edit) {
     <label class="f">Start date<input type="date" id="fAStart" value="${esc(a.aStart || M.today())}" required></label>
     <label class="f">End date<input type="date" id="fAEnd" value="${esc(a.aEnd || "")}"></label>
     <label class="f">Owner<select id="fPerson">${personOpts(a.person || myName() || (cfg().team || [])[0])}</select></label>
-    <label class="f">Kickoff date<input type="date" id="fKickoff" value="${esc(a.kickoff || "")}" required></label>
-    <label class="f">Go-live date<input type="date" id="fGoLive" value="${esc(a.goLive || "")}" required></label>
+    <label class="f">Kickoff date<input type="date" id="fKickoff" value="${esc(a.kickoff || "")}"${needsMilestones(kind) ? " required" : ""}></label>
+    <label class="f">Go-live date<input type="date" id="fGoLive" value="${esc(a.goLive || "")}"${needsMilestones(kind) ? " required" : ""}></label>
+    ${needsMilestones(kind) ? "" : `<p class="note wide">Kickoff and go-live are optional for ${esc(kind)} assignments.</p>`}
     <label class="f wide">Support — others who may log hours
       <select id="fSupport" multiple size="3">${(cfg().team || []).map(t =>
         `<option${(a.support || []).includes(t) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></label>
@@ -532,19 +555,28 @@ const hiddenFor = (person, d) => ((C.db() || {}).hidden || {})[person + "|" + d]
 
 function allocLines(person, d) {
   const cat = CAT(), out = [];
-  clientEngs(person).forEach(a => {
+  allEngs(person).forEach(a => {
+    const kind = kindOf(a);
     const steps = M.catSteps(a, cat, M.today()).filter(s => s.inAllocation);
     const near = steps.filter(s => !s.done || s.due === d);
-    near.forEach(s =>
-      out.push({ aid: a.id, client: a.client, sid: s.id, task: s.title, est: s.est, kind: a.type || "BFS" }));
+    if (near.length) {
+      near.forEach(s => out.push({ aid: a.id, client: a.client, sid: s.id,
+        task: s.title, est: s.est, kind }));
+    } else if (kind === "Internal" || !steps.length) {
+      // no checklist behind it, so offer that work type's task list instead
+      taskNames(kind).forEach(t => out.push({ aid: a.id, client: a.client,
+        sid: kind.toLowerCase().slice(0, 3) + "-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40),
+        task: t, est: 0, kind }));
+    }
   });
-  if (INTERNAL()) taskNames("Internal").forEach(t =>
-    out.push({ aid: "INTERNAL", client: "Internal", sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
-      task: t, est: 0, kind: "Internal" }));
+  const legacy = engs()["INTERNAL"];
+  if (legacy && !legacy.deleted && !out.some(x => x.aid === "INTERNAL"))
+    taskNames("Internal").forEach(t => out.push({ aid: "INTERNAL", client: legacy.client || "Internal",
+      sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40), task: t, est: 0, kind: "Internal" }));
   M.rows(ents(), { person, from: d, to: d }).forEach(e => {
     if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
       out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId,
-        task: e.task || "Other", est: 0, kind: (engs()[e.aid] || {}).type || "Internal" });
+        task: e.task || "Other", est: 0, kind: kindOf(engs()[e.aid] || {}) });
   });
   const hid = hiddenFor(person, d);
   return out.filter(x => !hid.includes(x.aid + "|" + x.sid));
@@ -577,15 +609,18 @@ function vAlloc() {
         const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
         const first = L.client !== last; last = L.client;
         return `<tr><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
-          <td><input ${at} data-f="task" data-base="${esc(L.task)}" list="tasks-${esc(L.kind)}" value="${esc(e.task || L.task)}" style="width:100%"${dis}></td>
+          <td><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%"${dis}>
+            ${taskOptions(L.kind, e.task || L.task)}</select></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
           <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
           <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
       }).join("") || `<tr><td colspan="6" class="muted">Nothing to log. Create an assignment, or turn on internal time in Setup.</td></tr>`}
       </tbody></table></div>
-      ${ed && hiddenFor(person, d).length ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line)">
-        <button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${hiddenFor(person, d).length} removed row(s)</button></p>` : ""}
+      ${ed ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn sm" data-act="addAllocTask" data-d="${d}" data-p="${esc(person)}">+ Add a task to this day</button>
+        ${hiddenFor(person, d).length ? `<button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${hiddenFor(person, d).length} removed row(s)</button>` : ""}
+      </p>` : ""}
     </div>`;
   };
 
@@ -597,7 +632,6 @@ function vAlloc() {
   <p class="lede">${isAdmin() ? "Pick a person, or the whole team to see a day at a time." : `Your allocation, ${esc(myName())}.`}
     Rows come from your assignments. Rename a task, or remove it for that day — nothing is deleted.</p>
   ${rangeControls()}
-  ${taskDatalists()}
   ${days.length ? body : `<div class="card">No working days in that range.</div>`}`;
 }
 
@@ -880,14 +914,26 @@ function vSetup() {
 
 /* ===================== Packages (admin) ===================== */
 const CAT = () => C.catalogue() || { packages: [], phases: [], tasks: [], meetings: [] };
+const KINDS = ["BFS", "BES", "Internal"];
+const pkgsFor = kind => (CAT().packages || [])
+  .filter(p => !p.is_addon && (p.category || "BFS") === kind);
+const addonsFor = kind => (CAT().packages || [])
+  .filter(p => p.is_addon && (!p.category || p.category === "Add-on" || p.category === kind));
+const needsMilestones = kind => kind === "BFS";
+const showZifo = () => isAdmin();
 const TEMPLATES = new Set(["kickoff", "accessRequest"]);
 const hasTemplate = n => TEMPLATES.has(String(n || "").trim());
 const taskNames = kind => ((C.taskList && C.taskList()) || [])
   .filter(t => t.kind === kind).map(t => t.name);
-const taskDatalists = () => ["BFS", "BES", "Internal"].map(k =>
-  `<datalist id="tasks-${k}">${taskNames(k).map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>`).join("");
+function taskOptions(kind, current) {
+  const names = taskNames(kind);
+  const cur = String(current || "");
+  const has = names.includes(cur);
+  return names.map(n => `<option${n === cur ? " selected" : ""}>${esc(n)}</option>`).join("")
+    + (has || !cur ? "" : `<option selected>${esc(cur)}</option>`);
+}
 const pkgName = id => { const p = (CAT().packages || []).find(x => x.id === id); return p ? p.name : (id || "No package"); };
-let pkSel = "", pkTab = "phases";
+let pkSel = "", pkTab = "phases", pkCat = "BFS";
 
 function pkReconcile(p) {
   const t = CAT().tasks.filter(x => x.package_id === p.id);
@@ -900,10 +946,16 @@ function pkReconcile(p) {
 
 function vPkgs() {
   const cat = CAT();
-  if (!cat.packages.length) return `<h1>Service packages</h1>
+  if (!cat.packages.length) return `<h1>Work types &amp; packages</h1>
     <div class="card">Nothing loaded yet. If this is a new database, run the seed script from the setup manual.</div>`;
-  const list = cat.packages;
-  if (!pkSel || !list.some(p => p.id === pkSel)) pkSel = list[0].id;
+  const list = cat.packages.filter(p => (p.category || "BFS") === (pkCat || "BFS"));
+  if (!list.length) { pkSel = ""; }
+  else if (!pkSel || !list.some(p => p.id === pkSel)) pkSel = list[0].id;
+  if (!list.length) return `<h1>Work types &amp; packages</h1>
+    <div class="controls">${["BFS","BES","Internal","Add-on"].map(k =>
+      `<button class="btn${pkCat === k ? " pri" : ""}" data-pcat="${k}">${k}</button>`).join("")}</div>
+    <div class="card">No ${esc(pkCat)} packages yet.
+      <p style="margin:10px 0 0"><button class="btn pri" data-act="pkAdd">+ New ${esc(pkCat)} package</button></p></div>`;
   const p = list.find(x => x.id === pkSel);
   const rc = pkReconcile(p);
 
@@ -934,6 +986,8 @@ function vPkgs() {
         ${["Single", "Test + Prod", "Dev + Test + Prod"].map(t =>
           `<option${p.tenants === t ? " selected" : ""}>${t}</option>`).join("")}</select></label>
       ${F("Modules", "modules", p.modules, "100%")}
+      <label class="f">Work type<select data-pkf="category">${["BFS", "BES", "Internal", "Add-on"].map(k =>
+        `<option${(p.category || "BFS") === k ? " selected" : ""}>${k}</option>`).join("")}</select></label>
     </div>
     <p style="margin:13px 0 0;display:flex;gap:9px;flex-wrap:wrap">
       <button class="btn" data-act="pkDup">Duplicate package</button>
@@ -1005,8 +1059,10 @@ function vPkgs() {
 
   const body = { details: detail, phases: phTable, tasks: tkTable, meetings: mtTable }[pkTab] || phTable;
 
-  return `<h1>Service packages</h1>
-  <p class="lede">The whole catalogue, editable here. Changes apply to assignments created from now on; existing assignments keep the schedule they were created with.</p>
+  return `<h1>Work types &amp; packages</h1>
+  <div class="controls">${["BFS", "BES", "Internal", "Add-on"].map(k =>
+    `<button class="btn${pkCat === k ? " pri" : ""}" data-pcat="${k}">${k} (${cat.packages.filter(p => (p.category || "BFS") === k).length})</button>`).join("")}</div>
+  <p class="lede">Every package for BFS, BES and Internal, editable here. Changes apply to assignments created from now on; existing assignments keep the schedule they were created with.</p>
 
   <div class="grid g4">
     <div class="card stat ${Math.abs(rc.diff) > 0.02 ? "bad" : "good"}"><b>${M.h(rc.th) || 0} h</b>
@@ -1055,17 +1111,19 @@ function vTasks() {
 
   <div class="scroll"><table><thead><tr>
     <th style="width:60px">Order</th><th style="min-width:230px">Task name</th>
-    <th style="min-width:280px">Description</th><th style="width:90px">Active</th><th style="width:90px"></th>
+    <th style="min-width:230px">Description</th><th style="min-width:150px">Prima category</th>
+    <th style="width:80px">Active</th><th style="width:90px"></th>
   </tr></thead><tbody>
   ${list.map(t => `<tr>
     <td><input class="n" data-tkr="${t.id}" data-f="ord" value="${esc(t.ord)}" style="width:52px"></td>
     <td><input data-tkr="${t.id}" data-f="name" value="${esc(t.name)}" style="width:100%"></td>
     <td><input data-tkr="${t.id}" data-f="description" value="${esc(t.description || "")}" style="width:100%"></td>
+    <td><input data-tkr="${t.id}" data-f="prima_category" value="${esc(t.prima_category || "")}" placeholder="Prima code" style="width:100%"></td>
     <td><select data-tkr="${t.id}" data-f="active">
       <option value="true"${t.active ? " selected" : ""}>Yes</option>
       <option value="false"${t.active ? "" : " selected"}>No</option></select></td>
     <td><button class="btn sm" data-act="tkrDrop" data-id="${t.id}">Remove</button></td></tr>`).join("")
-    || `<tr><td colspan="5" class="muted">No ${esc(tkKind)} tasks yet.</td></tr>`}
+    || `<tr><td colspan="6" class="muted">No ${esc(tkKind)} tasks yet.</td></tr>`}
   </tbody></table></div>
   <p style="margin:12px 0 0"><button class="btn" data-act="tkrAdd">+ Add ${esc(tkKind)} task</button></p>
   <p class="note">Turning a task off stops it being offered from now on. Hours already logged against it are untouched.</p>`;
@@ -1316,28 +1374,30 @@ function mailFor(a, which, meet) {
 /* ===================== events ===================== */
 $("nav").addEventListener("click", e => { const v = e.target.closest("[data-nav]"); if (v) go("#/" + v.dataset.nav); });
 
+/* One place for an allocation cell, whether it is typed or chosen from a list. */
+function handleEntry(t, d) {
+  let v = t.value;
+  if (d.f !== "comment" && d.f !== "task") {
+    v = v.replace(",", ".");
+    if ((v !== "" && isNaN(+v)) || +v < 0 || +v > 24) { t.style.outline = "2px solid var(--bad)"; return; }
+    t.style.outline = ""; v = v === "" ? null : +v;
+  }
+  const cur = ents()[d.e] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid,
+    task: "", est: null, act: null, comment: "" };
+  const nx = { ...cur, [d.f]: v };
+  const tr = t.closest("tr"), nameBox = tr && tr.querySelector('[data-f="task"]');
+  if (nameBox) {
+    nx.task = nameBox.value;
+    // a name the person actually changed is worth keeping on its own
+    nx.renamed = nameBox.value.trim() !== (nameBox.dataset.base || "").trim();
+  }
+  C.queueEntry(nx);
+  updTotals(d.d, d.p);
+}
+
 $("app").addEventListener("input", e => {
   const t = e.target, d = t.dataset;
-  if (d.e) {
-    let v = t.value;
-    if (d.f !== "comment" && d.f !== "task") {
-      v = v.replace(",", ".");
-      if ((v !== "" && isNaN(+v)) || +v < 0 || +v > 24) { t.style.outline = "2px solid var(--bad)"; return; }
-      t.style.outline = ""; v = v === "" ? null : +v;
-    }
-    const key = d.e;
-    const cur = ents()[key] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid, task: "", est: null, act: null, comment: "" };
-    const nx = { ...cur, [d.f]: v };
-    const tr = t.closest("tr"), nameBox = tr && tr.querySelector('[data-f="task"]');
-    if (nameBox) {
-      nx.task = nameBox.value;
-      // a name the person actually changed is worth keeping on its own
-      nx.renamed = nameBox.value.trim() !== (nameBox.dataset.base || "").trim();
-    }
-    C.queueEntry(nx);
-    updTotals(d.d, d.p);
-    return;
-  }
+  if (d.e) { handleEntry(t, d); return; }
   if (!isAdmin()) return;
   if (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined) {
     catEdit(t, d); return;
@@ -1365,6 +1425,8 @@ $("app").addEventListener("input", e => {
 
 $("app").addEventListener("change", async e => {
   const t = e.target, d = t.dataset, id = t.id;
+  // a dropdown fires change rather than input, so allocation cells are handled here too
+  if (d.e) { handleEntry(t, d); return; }
   if (id === "cFrom") { U.from = t.value || U.from; return route(); }
   if (id === "cTo") { U.to = t.value || U.to; return route(); }
   if (id === "cPerson") { U.person = t.value; return route(); }
@@ -1417,10 +1479,11 @@ $("app").addEventListener("submit", async e => {
   e.preventDefault();
   const v = i => ($(i) ? $(i).value.trim() : "");
   const multi = i => $(i) ? [...$(i).selectedOptions].map(o => o.value) : [];
-  const id = v("fId") || "ASG-" + String(Date.now()).slice(-6);
+  const kind = U.newKind || (engs()[v("fId")] || {}).kind || "BFS";
+  const id = v("fId") || (kind === "Internal" ? "INT-" : kind === "BES" ? "BES-" : "BFS-") + String(Date.now()).slice(-6);
   const existing = engs()[id];
   const a = {
-    id, client: v("fClient"), accountOwner: v("fOwner"), website: v("fWeb"), linkedin: v("fLi"),
+    id, kind, client: v("fClient"), accountOwner: v("fOwner"), website: v("fWeb"), linkedin: v("fLi"),
     tz: v("fTz"), person: v("fPerson"), support: multi("fSupport"),
     packageId: v("fPkg"), project: v("fProject"),
     benchlingH: +v("fBench") || 0, zifoH: +v("fZifo") || 0,
@@ -1432,7 +1495,8 @@ $("app").addEventListener("submit", async e => {
     addons: (existing || {}).addons || []
   };
   if (!a.client || !a.aStart) { toast("Client name and assignment start date are required"); return; }
-  if (!a.kickoff || !a.goLive) { toast("Both the kickoff and go-live dates are needed"); return; }
+  if (needsMilestones(kind) && (!a.kickoff || !a.goLive)) {
+    toast("BFS assignments need both the kickoff and go-live dates"); return; }
   try {
     await C.saveAssignment(a);
     let extra = 0;
@@ -1451,6 +1515,7 @@ $("app").addEventListener("click", async e => {
   if (tick) {
     const a = engs()[tick.dataset.id]; if (!a || !canEditAsg(a)) return;
     const sid = tick.dataset.tick;
+    keepScroll = true;
     const was = !!(a.done && a.done[sid]);
     (a.done ??= {});
     if (was) delete a.done[sid]; else a.done[sid] = { at: Date.now(), by: S.profile.name };
@@ -1460,6 +1525,10 @@ $("app").addEventListener("click", async e => {
       toast("Could not save: " + err.message); route(); }
     return route();
   }
+  const nk = e.target.closest("[data-nkind]");
+  if (nk) { U.newKind = nk.dataset.nkind; return route(); }
+  const pcat = e.target.closest("[data-pcat]");
+  if (pcat) { pkCat = pcat.dataset.pcat; pkSel = ""; return route(); }
   const tkind = e.target.closest("[data-tkind]");
   if (tkind) { tkKind = tkind.dataset.tkind; return route(); }
   const sel = e.target.closest("[data-pk]");
@@ -1472,6 +1541,17 @@ $("app").addEventListener("click", async e => {
   if (act === "goCal") return go("#/cal");
   if (act === "calWk") { U.calWeek = M.addDays(U.calWeek, +b.dataset.d); return route(); }
   if (act === "calThis") { U.calWeek = M.monday(M.today()); return route(); }
+  if (act === "addAllocTask") {
+    const d = b.dataset.d, person = b.dataset.p;
+    const names = [...new Set(["BFS", "BES", "Internal"].flatMap(taskNames))];
+    const picked = prompt("Which task? Type any name, or one of your own list:", names[0] || "");
+    if (!picked || !picked.trim()) return;
+    const sid = "x-" + picked.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40);
+    C.queueEntry({ date: d, person, aid: "INTERNAL", stepId: sid, task: picked.trim(),
+      est: null, act: null, comment: "", renamed: true });
+    await C.flush();
+    return route();
+  }
   if (act === "rowHide") {
     try { await C.hideRow(b.dataset.p, b.dataset.d, b.dataset.row, S.profile.name); }
     catch (e) { toast(e.message); }
@@ -1602,7 +1682,8 @@ $("app").addEventListener("click", async e => {
   if (act === "pkAdd") {
     const id = (prompt("Short ID for the new package, e.g. BFS-16-20") || "").trim().toUpperCase();
     if (!id) return;
-    try { const r = await C.addPackage({ id, name: "New package", kind: "BFS", weeks: 13,
+    try { const r = await C.addPackage({ id, name: `New ${pkCat} package`, kind: pkCat === "Add-on" ? "BFS" : pkCat,
+            category: pkCat, is_addon: pkCat === "Add-on", weeks: 13,
             benchling_hours: 0, zifo_hours: 0, max_hours_per_week: 4, ord: 99 });
       C.catalogue().packages.push(r); pkSel = id; pkTab = "details"; route(); toast("Package created"); }
     catch (e) { toast(e.message); }
