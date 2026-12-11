@@ -411,6 +411,27 @@ function vAssignment(id) {
     <button class="btn" data-act="mail" data-id="${esc(a.id)}" data-tpl="accessRequest">Copy access request</button></p>` : ""}
   ${granted ? "" : `<p class="note">${pr.locked} step${pr.locked === 1 ? "" : "s"} stay locked until a tenant is marked granted.</p>`}
 
+  <h2>Tasks added to this assignment</h2>
+  <p class="muted" style="margin-top:-4px">Anything the package did not include. These appear in Allocation under this
+    client, greyed out until someone logs hours against them.</p>
+  <div class="scroll"><table><thead><tr><th>Task</th><th>Phase</th><th class="n">Hours</th>
+    <th>Due</th><th>Billable</th><th>In Allocation</th><th></th></tr></thead><tbody>
+    ${(a.extraTasks || []).map(x => `<tr>
+      <td><input data-xt="${x.id}" data-f="name" value="${esc(x.name)}" style="width:100%;min-width:200px"${dis}></td>
+      <td><input data-xt="${x.id}" data-f="phase_name" value="${esc(x.phase_name || "")}" style="width:100%;min-width:140px"${dis}></td>
+      <td class="n"><input class="n" data-xt="${x.id}" data-f="hours" value="${esc(x.hours)}" style="width:58px;text-align:right"${dis}></td>
+      <td><input type="date" data-xt="${x.id}" data-f="due_date" value="${esc(x.due_date || "")}"${dis}></td>
+      <td><select data-xt="${x.id}" data-f="billable"${dis}>
+        <option value="true"${x.billable ? " selected" : ""}>Yes</option>
+        <option value="false"${x.billable ? "" : " selected"}>No</option></select></td>
+      <td><select data-xt="${x.id}" data-f="in_allocation"${dis}>
+        <option value="true"${x.in_allocation ? " selected" : ""}>Yes</option>
+        <option value="false"${x.in_allocation ? "" : " selected"}>No</option></select></td>
+      <td>${ed ? `<button class="btn sm" data-act="xtDrop" data-xid="${x.id}">✕</button>` : ""}</td></tr>`).join("")
+      || `<tr><td colspan="7" class="muted">Nothing added yet. The checklist below came from the package.</td></tr>`}
+  </tbody></table></div>
+  ${ed ? `<p style="margin:12px 0 0"><button class="btn" data-act="xtAdd" data-id="${esc(a.id)}">+ Add a task</button></p>` : ""}
+
   ${addons.length && ed ? `<h2>Add-ons</h2>
   <div class="card"><div style="display:flex;gap:9px;flex-wrap:wrap;align-items:center">
     ${addons.map(x => (a.addons || []).includes(x.id)
@@ -559,25 +580,36 @@ function allocLines(person, d) {
     const kind = kindOf(a);
     const steps = M.catSteps(a, cat, M.today()).filter(s => s.inAllocation);
     const near = steps.filter(s => !s.done || s.due === d);
+
+    // tasks from the package
     if (near.length) {
       near.forEach(s => out.push({ aid: a.id, client: a.client, sid: s.id,
         task: s.title, est: s.est, kind }));
     } else if (kind === "Internal" || !steps.length) {
-      // no checklist behind it, so offer that work type's task list instead
+      // nothing scheduled behind it, so offer that work type's task list
       taskNames(kind).forEach(t => out.push({ aid: a.id, client: a.client,
         sid: kind.toLowerCase().slice(0, 3) + "-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40),
         task: t, est: 0, kind }));
     }
+
+    // tasks someone added to the assignment by hand
+    (a.extraTasks || []).filter(x => x.in_allocation !== false).forEach(x =>
+      out.push({ aid: a.id, client: a.client, sid: "ex-" + x.id, task: x.name,
+        est: +x.hours || 0, kind, added: true }));
   });
+
   const legacy = engs()["INTERNAL"];
   if (legacy && !legacy.deleted && !out.some(x => x.aid === "INTERNAL"))
     taskNames("Internal").forEach(t => out.push({ aid: "INTERNAL", client: legacy.client || "Internal",
       sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40), task: t, est: 0, kind: "Internal" }));
+
+  // anything already logged that day but not in any list above
   M.rows(ents(), { person, from: d, to: d }).forEach(e => {
     if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
       out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId,
         task: e.task || "Other", est: 0, kind: kindOf(engs()[e.aid] || {}) });
   });
+
   const hid = hiddenFor(person, d);
   return out.filter(x => !hid.includes(x.aid + "|" + x.sid));
 }
@@ -608,9 +640,12 @@ function vAlloc() {
         const e = ents()[key] || {};
         const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
         const first = L.client !== last; last = L.client;
-        return `<tr><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
+        const used = !!(e.est || e.act || (e.comment || "").trim());
+        const faded = !used ? ' class="suggested"' : "";
+        return `<tr${faded}><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
           <td><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%"${dis}>
-            ${taskOptions(L.kind, e.task || L.task)}</select></td>
+            ${taskOptions(L.kind, e.task || L.task)}</select>
+            ${L.added && !used ? `<span class="addedtag">added to the assignment</span>` : ""}</td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
           <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
@@ -1187,9 +1222,10 @@ const NUM2 = new Set(["hours"]);
 const childTimers = new Map();
 async function childEdit(kind, id, field, raw, now) {
   let val = raw;
-  if (field === "granted") val = raw === "true";
+  if (field === "granted" || field === "billable" || field === "in_allocation") val = raw === "true";
+  else if (field === "due_date") val = raw || null;
   else if (NUM2.has(field)) val = +String(raw).replace(",", ".") || 0;
-  const arr = kind === "meeting" ? "meetings" : "tenants";
+  const arr = kind === "meeting" ? "meetings" : kind === "xtask" ? "extraTasks" : "tenants";
   let row = null;
   for (const a of Object.values(engs())) { const f = (a[arr] || []).find(x => x.id === id); if (f) { row = f; break; } }
   if (!row) return;
@@ -1198,9 +1234,10 @@ async function childEdit(kind, id, field, raw, now) {
   const send = async () => {
     try {
       if (kind === "meeting") await C.saveMeetingRow(id, { [field]: val });
+      else if (kind === "xtask") await C.saveExtraTask(id, { [field]: val });
       else await C.saveTenant(id, { [field]: val });
       setSync();
-      if (field === "granted" || field === "meet_date") route();
+      if (field === "granted" || field === "meet_date" || field === "name" || field === "in_allocation") route();
     } catch (e) { row[field] = before; setSync("Not saved"); toast(e.message); route(); }
   };
   clearTimeout(childTimers.get(key)); setSync("Saving…");
@@ -1403,6 +1440,7 @@ $("app").addEventListener("input", e => {
     catEdit(t, d); return;
   }
   if (d.tkr !== undefined) { taskEdit(+d.tkr, d.f, t.value); return; }
+  if (d.xt !== undefined) { childEdit("xtask", +d.xt, d.f, t.value); return; }
   if (d.mr !== undefined) { childEdit("meeting", +d.mr, d.f, t.value); return; }
   if (d.tn !== undefined) { childEdit("tenant",  +d.tn, d.f, t.value); return; }
   if (d.team !== undefined) { const c = cfg(), old = c.team[+d.team], nw = t.value.trim();
@@ -1447,6 +1485,7 @@ $("app").addEventListener("change", async e => {
     await catEdit(t, d, true); return;
   }
   if (d.tkr !== undefined) { await taskEdit(+d.tkr, d.f, t.value, true); return; }
+  if (d.xt !== undefined) { await childEdit("xtask", +d.xt, d.f, t.value, true); return; }
   if (d.mr !== undefined) { await childEdit("meeting", +d.mr, d.f, t.value, true); return; }
   if (d.tn !== undefined) { await childEdit("tenant",  +d.tn, d.f, t.value, true); return; }
   if (d.shot !== undefined) {
@@ -1560,6 +1599,22 @@ $("app").addEventListener("click", async e => {
   if (act === "rowShowAll") {
     try { await C.showRows(b.dataset.p, b.dataset.d); } catch (e) { toast(e.message); }
     return route();
+  }
+  if (act === "xtAdd") {
+    const a = engs()[b.dataset.id]; if (!a) return;
+    const name = (prompt("What is the task called?") || "").trim();
+    if (!name) return;
+    try { await C.addExtraTask({ assignment_id: a.id, name, phase_name: "Added later",
+      hours: 0, billable: kindOf(a) !== "Internal", in_allocation: true,
+      ord: (a.extraTasks || []).length + 1, created_by: S.profile.name });
+      route(); toast("Added — it will show in Allocation under " + a.client); }
+    catch (e) { toast(e.message); }
+    return;
+  }
+  if (act === "xtDrop") {
+    if (!confirm("Remove this task? Hours already logged against it stay.")) return;
+    try { await C.dropExtraTask(+b.dataset.xid); route(); } catch (e) { toast(e.message); }
+    return;
   }
   if (act === "mtAddRow") {
     const a = engs()[b.dataset.id]; if (!a) return;
