@@ -115,6 +115,7 @@ const TABS = [
   ["prima",  "Prima",        "admin"],
   ["reports","Reports",      "admin"],
   ["pkgs",   "Packages",     "admin"],
+  ["tasks",  "Tasks",        "admin"],
   ["setup",  "Setup",        "admin"],
   ["users",  "Users",        "admin"]
 ];
@@ -142,7 +143,7 @@ function route() {                     // explicit action: always redraw
   if (view !== "a" && view !== "new" && !tabs().some(t => t[0] === view)) view = "dash";
   const active = (view === "a" || view === "new") ? "dash" : view;
   $("nav").innerHTML = tabs().map(([k, l]) => `<button data-nav="${k}" class="${k === active ? "on" : ""}">${l}</button>`).join("");
-  const fn = { dash: vDash, cal: vCal, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs,
+  const fn = { dash: vDash, cal: vCal, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs, tasks: vTasks,
                reports: vReports, setup: vSetup, users: vUsers, a: () => vAssignment(id), new: vNew }[view];
   $("app").innerHTML = fn ? fn() : vDash();
   window.scrollTo(0, 0);
@@ -158,7 +159,8 @@ const personOpts = (sel, all) => (all ? `<option value="__all"${sel === "__all" 
   + (cfg().team || []).map(p => `<option${p === sel ? " selected" : ""}>${esc(p)}</option>`).join("");
 const viewPerson = () => isAdmin() ? (U.dashPerson || myName() || (cfg().team || [])[0] || "") : myName();
 const clientEngs = p => Object.values(engs()).filter(a =>
-  a.id !== "INTERNAL" && (!p || a.person === p || (a.support || []).includes(p)));
+  a.id !== "INTERNAL" && !a.deleted && (!p || a.person === p || (a.support || []).includes(p)));
+const liveEngs = () => Object.values(engs()).filter(a => !a.deleted);
 const myEngs = () => clientEngs(viewPerson());
 const INTERNAL = () => engs()["INTERNAL"];
 
@@ -255,9 +257,14 @@ function vCal() {
   const cell = {};
   const put = (d, item) => { (cell[d] ??= []).push(item); };
   list.forEach(a => {
-    (a.meetings || []).forEach(m => { if (m.meet_date && m.meet_date >= days[0] && m.meet_date <= days[4])
+    (a.meetings || []).forEach(m => {
+      if (!m.meet_date || m.meet_date < days[0] || m.meet_date > days[4]) return;
+      const kk = M.kickoffTimes(m.meet_date, a.tz, m.meet_time_ist);
       put(m.meet_date, { kind: "meeting", time: m.meet_time_ist, title: m.name, who: a.client,
-        aid: a.id, hours: +m.hours || 1, tz: a.tz }); });
+        aid: a.id, hours: +m.hours || 1, tz: a.tz,
+        local: kk.local && kk.local !== "\u2014"
+          ? kk.local + " " + kk.tz + (kk.localDay ? " (" + kk.localDay + ")" : "") : "" });
+    });
     M.catSteps(a, cat, M.today()).forEach(s => { if (s.due >= days[0] && s.due <= days[4])
       put(s.due, { kind: s.done ? "done" : s.locked ? "locked" : s.overdue ? "late" : "task",
         title: s.title, who: a.client, aid: a.id, hours: s.est }); });
@@ -284,7 +291,7 @@ function vCal() {
           ${items.map(x => `<div style="border-left:3px solid ${colour(x.kind)};padding:5px 0 5px 9px">
             <div style="font-size:12.5px;font-weight:600">${x.kind === "meeting" ? esc(x.time) + " " : ""}${esc(x.title)}</div>
             <div style="font-size:11.5px;color:var(--faint)">${esc(x.who)}${x.hours ? " · " + M.h(x.hours) + " h" : ""}</div>
-            ${x.kind === "meeting" && x.tz ? `<div style="font-size:11px;color:var(--faint)">${esc(M.kickoffTimes(x.time && false ? "" : days[0], x.tz).tz)}</div>` : ""}
+            ${x.local ? `<div style="font-size:11px;color:var(--faint)">client ${esc(x.local)}</div>` : ""}
           </div>`).join("") || `<span class="muted" style="font-size:12.5px">Nothing scheduled</span>`}
         </div></div>`;
     }).join("")}
@@ -323,7 +330,7 @@ function vAssignment(id) {
         : `<span class="pill warn">not scheduled</span>`}</td>
       <td class="n"><input class="n" data-mr="${m.id}" data-f="hours" value="${esc(m.hours)}" style="width:56px;text-align:right"${dis}></td>
       <td>${m.meet_date ? `<button class="btn sm" data-act="mtIcs" data-id="${esc(a.id)}" data-mid="${m.id}">.ics</button>` : ""}
-          <button class="btn sm" data-act="mtMail" data-id="${esc(a.id)}" data-mid="${m.id}">Copy email</button>
+          ${hasTemplate(m.email_template || "kickoff") ? `<button class="btn sm" data-act="mtMail" data-id="${esc(a.id)}" data-mid="${m.id}">Copy email</button>` : `<span class="ro">email pending</span>`}
           ${ed ? `<button class="btn sm" data-act="mtDrop" data-mid="${m.id}">✕</button>` : ""}</td></tr>`;
   };
 
@@ -409,7 +416,8 @@ function vAssignment(id) {
       <div><div class="title">${esc(s.title)}</div>
         <div class="sub">${esc(M.fdl(s.due))}${s.est ? " · " + M.h(s.est) + " h" : ""}${s.overdue ? ' · <span style="color:var(--bad)">overdue</span>' : ""}</div></div>
       <div style="display:flex;gap:6px;align-items:center">
-        ${s.email ? `<button class="btn sm" data-act="mail" data-id="${esc(a.id)}" data-tpl="${esc(s.email)}">Copy email</button>` : ""}
+        ${s.email && hasTemplate(s.email) ? `<button class="btn sm" data-act="mail" data-id="${esc(a.id)}" data-tpl="${esc(s.email)}">Copy email</button>`
+          : s.email ? `<span class="ro" title="No template written for this step yet">email pending</span>` : ""}
         ${s.locked ? `<span class="ro">gated</span>` : ""}</div></div>`).join("")}
   </div>`).join("") || `<div class="card" style="margin-top:14px">No package chosen, so there is no checklist. Edit the assignment and pick one.</div>`}`;
 }
@@ -520,24 +528,25 @@ function vTeam() {
 }
 
 /* ===================== 3 · Allocation ===================== */
-const allocKey = (d, p) => `alloc:${p}:${d}`;
-const hiddenRows = () => (S.hidden ??= {});
+const hiddenFor = (person, d) => ((C.db() || {}).hidden || {})[person + "|" + d] || [];
 
 function allocLines(person, d) {
   const cat = CAT(), out = [];
   clientEngs(person).forEach(a => {
     const steps = M.catSteps(a, cat, M.today()).filter(s => s.inAllocation);
     const near = steps.filter(s => !s.done || s.due === d);
-    (near.length ? near : steps).forEach(s =>
-      out.push({ aid: a.id, client: a.client, sid: s.id, task: s.title, est: s.est }));
+    near.forEach(s =>
+      out.push({ aid: a.id, client: a.client, sid: s.id, task: s.title, est: s.est, kind: a.type || "BFS" }));
   });
-  if (INTERNAL()) (cfg().internalTasks || DEFAULT_INTERNAL).forEach(t =>
-    out.push({ aid: "INTERNAL", client: "Internal", sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-"), task: t, est: 0 }));
+  if (INTERNAL()) taskNames("Internal").forEach(t =>
+    out.push({ aid: "INTERNAL", client: "Internal", sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+      task: t, est: 0, kind: "Internal" }));
   M.rows(ents(), { person, from: d, to: d }).forEach(e => {
     if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
-      out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId, task: e.task || "Other", est: 0 });
+      out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId,
+        task: e.task || "Other", est: 0, kind: (engs()[e.aid] || {}).type || "Internal" });
   });
-  const hid = hiddenRows()[allocKey(d, person)] || [];
+  const hid = hiddenFor(person, d);
   return out.filter(x => !hid.includes(x.aid + "|" + x.sid));
 }
 
@@ -568,15 +577,15 @@ function vAlloc() {
         const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
         const first = L.client !== last; last = L.client;
         return `<tr><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
-          <td><input ${at} data-f="task" value="${esc(e.task || L.task)}" style="width:100%"${dis}></td>
+          <td><input ${at} data-f="task" data-base="${esc(L.task)}" list="tasks-${esc(L.kind)}" value="${esc(e.task || L.task)}" style="width:100%"${dis}></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
           <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
           <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
           <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
       }).join("") || `<tr><td colspan="6" class="muted">Nothing to log. Create an assignment, or turn on internal time in Setup.</td></tr>`}
       </tbody></table></div>
-      ${ed && (hiddenRows()[allocKey(d, person)] || []).length ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line)">
-        <button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${(hiddenRows()[allocKey(d, person)] || []).length} removed row(s)</button></p>` : ""}
+      ${ed && hiddenFor(person, d).length ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line)">
+        <button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${hiddenFor(person, d).length} removed row(s)</button></p>` : ""}
     </div>`;
   };
 
@@ -588,6 +597,7 @@ function vAlloc() {
   <p class="lede">${isAdmin() ? "Pick a person, or the whole team to see a day at a time." : `Your allocation, ${esc(myName())}.`}
     Rows come from your assignments. Rename a task, or remove it for that day — nothing is deleted.</p>
   ${rangeControls()}
+  ${taskDatalists()}
   ${days.length ? body : `<div class="card">No working days in that range.</div>`}`;
 }
 
@@ -846,14 +856,9 @@ function vSetup() {
     ${engs()["INTERNAL"] ? pill("ok", "Internal time is set up")
       : `<button class="btn go" data-act="mkInternal">Turn on internal time</button>`}
     ${engs()["INTERNAL"] ? `
-    <div class="scroll" style="border:0;margin-top:12px"><table><thead><tr><th>Activity</th><th></th></tr></thead><tbody>
-      ${(c.internalTasks || []).map((t, i) => `<tr>
-        <td><input data-itask="${i}" value="${esc(t)}" style="width:280px"></td>
-        <td><button class="btn sm" data-act="delITask" data-i="${i}">Remove</button></td></tr>`).join("")
-        || `<tr><td colspan="2" class="muted">No activities yet.</td></tr>`}
-    </tbody></table></div>
-    <p style="margin:12px 0 0"><button class="btn" data-act="addITask">+ Add activity</button></p>
-    <p class="note">Each activity becomes a row on everyone's Allocation under Internal.</p>` : ""}
+    <p class="note" style="margin-top:12px">Internal activities, and the BFS and BES task lists, are now edited on the
+      <b>Tasks</b> tab. There are ${taskNames("Internal").length} internal activities,
+      ${taskNames("BFS").length} BFS tasks and ${taskNames("BES").length} BES tasks.</p>` : ""}
   </div>
   <h2>BLL weeks</h2>
   <div class="controls">
@@ -875,6 +880,12 @@ function vSetup() {
 
 /* ===================== Packages (admin) ===================== */
 const CAT = () => C.catalogue() || { packages: [], phases: [], tasks: [], meetings: [] };
+const TEMPLATES = new Set(["kickoff", "accessRequest"]);
+const hasTemplate = n => TEMPLATES.has(String(n || "").trim());
+const taskNames = kind => ((C.taskList && C.taskList()) || [])
+  .filter(t => t.kind === kind).map(t => t.name);
+const taskDatalists = () => ["BFS", "BES", "Internal"].map(k =>
+  `<datalist id="tasks-${k}">${taskNames(k).map(n => `<option value="${esc(n)}"></option>`).join("")}</datalist>`).join("");
 const pkgName = id => { const p = (CAT().packages || []).find(x => x.id === id); return p ? p.name : (id || "No package"); };
 let pkSel = "", pkTab = "phases";
 
@@ -1025,6 +1036,41 @@ function vPkgs() {
   </div>`;
 }
 
+
+/* ===================== Tasks (admin) ===================== */
+let tkKind = "Internal";
+function vTasks() {
+  const all = (C.taskList && C.taskList()) || [];
+  const rowsFor = k => all.filter(t => t.kind === k).sort((a, b) => (a.ord || 0) - (b.ord || 0));
+  const list = rowsFor(tkKind);
+  return `<h1>Allocation tasks</h1>
+  <p class="lede">The task names people pick from in Allocation. BFS and BES tasks appear on client rows;
+    internal activities appear under Internal. People can still type something else if they need to.</p>
+
+  <div class="controls">
+    ${["BFS", "BES", "Internal"].map(k =>
+      `<button class="btn${tkKind === k ? " pri" : ""}" data-tkind="${k}">${k} (${rowsFor(k).length})</button>`).join("")}
+    <span class="muted" style="margin-left:auto;align-self:center">${all.length} tasks in total</span>
+  </div>
+
+  <div class="scroll"><table><thead><tr>
+    <th style="width:60px">Order</th><th style="min-width:230px">Task name</th>
+    <th style="min-width:280px">Description</th><th style="width:90px">Active</th><th style="width:90px"></th>
+  </tr></thead><tbody>
+  ${list.map(t => `<tr>
+    <td><input class="n" data-tkr="${t.id}" data-f="ord" value="${esc(t.ord)}" style="width:52px"></td>
+    <td><input data-tkr="${t.id}" data-f="name" value="${esc(t.name)}" style="width:100%"></td>
+    <td><input data-tkr="${t.id}" data-f="description" value="${esc(t.description || "")}" style="width:100%"></td>
+    <td><select data-tkr="${t.id}" data-f="active">
+      <option value="true"${t.active ? " selected" : ""}>Yes</option>
+      <option value="false"${t.active ? "" : " selected"}>No</option></select></td>
+    <td><button class="btn sm" data-act="tkrDrop" data-id="${t.id}">Remove</button></td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">No ${esc(tkKind)} tasks yet.</td></tr>`}
+  </tbody></table></div>
+  <p style="margin:12px 0 0"><button class="btn" data-act="tkrAdd">+ Add ${esc(tkKind)} task</button></p>
+  <p class="note">Turning a task off stops it being offered from now on. Hours already logged against it are untouched.</p>`;
+}
+
 /* ===================== 9 · Users ===================== */
 function vUsers() {
   const list = Object.values(usersOf()).sort((a, b) =>
@@ -1062,6 +1108,21 @@ function vUsers() {
 }
 
 
+
+/* ---------- the allocation task lists ---------- */
+const taskTimers = new Map();
+async function taskEdit(id, field, raw, now) {
+  const val = field === "active" ? raw === "true" : field === "ord" ? (+raw || 0) : raw;
+  const row = ((C.taskList && C.taskList()) || []).find(x => x.id === id);
+  if (!row) return;
+  const before = row[field]; row[field] = val;
+  const send = async () => {
+    try { await C.saveTaskRow(id, { [field]: val }); setSync(); if (field === "ord" || field === "active") route(); }
+    catch (e) { row[field] = before; setSync("Not saved"); toast(e.message); route(); }
+  };
+  clearTimeout(taskTimers.get(id + field)); setSync("Saving…");
+  if (now) await send(); else taskTimers.set(id + field, setTimeout(send, 700));
+}
 
 /* ---------- meetings and tenants on an assignment ---------- */
 const NUM2 = new Set(["hours"]);
@@ -1259,7 +1320,7 @@ $("app").addEventListener("input", e => {
   const t = e.target, d = t.dataset;
   if (d.e) {
     let v = t.value;
-    if (d.f !== "comment") {
+    if (d.f !== "comment" && d.f !== "task") {
       v = v.replace(",", ".");
       if ((v !== "" && isNaN(+v)) || +v < 0 || +v > 24) { t.style.outline = "2px solid var(--bad)"; return; }
       t.style.outline = ""; v = v === "" ? null : +v;
@@ -1267,9 +1328,11 @@ $("app").addEventListener("input", e => {
     const key = d.e;
     const cur = ents()[key] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid, task: "", est: null, act: null, comment: "" };
     const nx = { ...cur, [d.f]: v };
-    if (d.f !== "task" && !nx.task) {
-      const row = t.closest("tr"), nm = row && row.querySelector('[data-f="task"]');
-      nx.task = nm ? nm.value : "";
+    const tr = t.closest("tr"), nameBox = tr && tr.querySelector('[data-f="task"]');
+    if (nameBox) {
+      nx.task = nameBox.value;
+      // a name the person actually changed is worth keeping on its own
+      nx.renamed = nameBox.value.trim() !== (nameBox.dataset.base || "").trim();
     }
     C.queueEntry(nx);
     updTotals(d.d, d.p);
@@ -1279,6 +1342,7 @@ $("app").addEventListener("input", e => {
   if (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined) {
     catEdit(t, d); return;
   }
+  if (d.tkr !== undefined) { taskEdit(+d.tkr, d.f, t.value); return; }
   if (d.mr !== undefined) { childEdit("meeting", +d.mr, d.f, t.value); return; }
   if (d.tn !== undefined) { childEdit("tenant",  +d.tn, d.f, t.value); return; }
   if (d.team !== undefined) { const c = cfg(), old = c.team[+d.team], nw = t.value.trim();
@@ -1320,6 +1384,7 @@ $("app").addEventListener("change", async e => {
   if (isAdmin() && (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined)) {
     await catEdit(t, d, true); return;
   }
+  if (d.tkr !== undefined) { await taskEdit(+d.tkr, d.f, t.value, true); return; }
   if (d.mr !== undefined) { await childEdit("meeting", +d.mr, d.f, t.value, true); return; }
   if (d.tn !== undefined) { await childEdit("tenant",  +d.tn, d.f, t.value, true); return; }
   if (d.shot !== undefined) {
@@ -1386,14 +1451,17 @@ $("app").addEventListener("click", async e => {
   if (tick) {
     const a = engs()[tick.dataset.id]; if (!a || !canEditAsg(a)) return;
     const sid = tick.dataset.tick;
+    const was = !!(a.done && a.done[sid]);
     (a.done ??= {});
-    if (a.done[sid]) delete a.done[sid]; else a.done[sid] = { at: Date.now(), by: S.profile.name };
+    if (was) delete a.done[sid]; else a.done[sid] = { at: Date.now(), by: S.profile.name };
     route();                                   // reflect it at once
-    tick.disabled = true;
-    try { await C.patchAssignment(a.id, { done: a.done }); }
-    catch (err) { toast("Could not save: " + err.message); }
+    try { if (was) await C.untickStep(a.id, sid); else await C.tickStep(a.id, sid, S.profile.name); }
+    catch (err) { if (was) a.done[sid] = { at: Date.now() }; else delete a.done[sid];
+      toast("Could not save: " + err.message); route(); }
     return route();
   }
+  const tkind = e.target.closest("[data-tkind]");
+  if (tkind) { tkKind = tkind.dataset.tkind; return route(); }
   const sel = e.target.closest("[data-pk]");
   if (sel) { pkSel = sel.dataset.pk; return route(); }
   const ptab = e.target.closest("[data-pktab]");
@@ -1405,10 +1473,14 @@ $("app").addEventListener("click", async e => {
   if (act === "calWk") { U.calWeek = M.addDays(U.calWeek, +b.dataset.d); return route(); }
   if (act === "calThis") { U.calWeek = M.monday(M.today()); return route(); }
   if (act === "rowHide") {
-    const k = allocKey(b.dataset.d, b.dataset.p);
-    (hiddenRows()[k] ??= []).push(b.dataset.row); return route();
+    try { await C.hideRow(b.dataset.p, b.dataset.d, b.dataset.row, S.profile.name); }
+    catch (e) { toast(e.message); }
+    return route();
   }
-  if (act === "rowShowAll") { delete hiddenRows()[allocKey(b.dataset.d, b.dataset.p)]; return route(); }
+  if (act === "rowShowAll") {
+    try { await C.showRows(b.dataset.p, b.dataset.d); } catch (e) { toast(e.message); }
+    return route();
+  }
   if (act === "mtAddRow") {
     const a = engs()[b.dataset.id]; if (!a) return;
     try { await C.addMeetingRow({ assignment_id: a.id, name: "New meeting", hours: 1,
@@ -1508,6 +1580,19 @@ $("app").addEventListener("click", async e => {
   if (act === "rpCsv") { const s = buildReport(U.rpType)[0]; if (s) downloadCsv(`${U.rpType}_${U.from}_${U.to}.csv`, s[1]); return; }
 
   if (!isAdmin()) return;
+  if (act === "tkrAdd") {
+    try { const r = await C.addTaskRow({ kind: tkKind, name: "New task", description: "",
+      ord: ((C.taskList() || []).filter(x => x.kind === tkKind).length) + 1, active: true });
+      (C.db().tasks ??= []).push(r); route(); } catch (e) { toast(e.message); }
+    return;
+  }
+  if (act === "tkrDrop") {
+    if (!confirm("Remove this task? Hours already logged against it stay.")) return;
+    try { await C.dropTaskRow(+b.dataset.id);
+      C.db().tasks = (C.db().tasks || []).filter(x => x.id !== +b.dataset.id); route(); }
+    catch (e) { toast(e.message); }
+    return;
+  }
   if (act === "phAdd") return catAdd("phase");
   if (act === "tkAdd") return catAdd("task");
   if (act === "mtAdd") return catAdd("meeting");
