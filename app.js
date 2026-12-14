@@ -1264,7 +1264,7 @@ function vUsers() {
     <td>${u.active ? pill("ok", "Active") : pill("warn", "Waiting")}</td>
     <td>${u.id === S.profile.id ? `<span class="muted">You</span>`
       : `<button class="btn sm" data-act="toggleUser" data-uid="${esc(u.id)}">${u.active ? "Deactivate" : "Approve"}</button>
-         <button class="btn sm" data-act="delUser" data-uid="${esc(u.id)}">Remove</button>`}</td></tr>`).join("")
+`}</td></tr>`).join("")
     || `<tr><td colspan="6" class="muted">No accounts yet.</td></tr>`}
   </tbody></table></div>
   <div class="card" style="margin-top:16px"><b>How someone joins</b>
@@ -1272,7 +1272,11 @@ function vUsers() {
       You then <b>Approve</b> them and pick their <b>Team name</b> from the list you set up in Setup.</p>
     <p style="margin:8px 0 0"><span class="role admin">Admin</span> everything, including Setup, Users, Team Metrics, Prima and Reports.</p>
     <p style="margin:6px 0 0"><span class="role">User</span> their own Dashboard and Allocation, plus BLL and Salesforce to view.</p>
-    <p class="note">Forgotten passwords are reset by the person from the sign-in screen, not by you.</p></div>`;
+    <p class="note">Forgotten passwords are reset by the person from the sign-in screen, not by you.</p>
+    <p class="note"><b>Deactivate rather than delete.</b> Deactivating cuts off access immediately and keeps their
+      hours and their history. To remove someone's sign-in entirely, delete them in Supabase under
+      Authentication &rarr; Users — doing it here alone would leave an account that can neither sign in nor sign up
+      again.</p></div>`;
 }
 
 
@@ -1900,12 +1904,6 @@ $("app").addEventListener("click", async e => {
     if (!confirm("Delete this assignment? Recorded hours stay but are no longer grouped under it.")) return;
     await C.deleteAssignment(id);
     toast("Deleted"); return go("#/dash");
-  }
-  if (act === "delUser") {
-    const u = usersOf()[b.dataset.uid]; if (!u) return;
-    if (!confirm(`Remove ${u.name || u.email}? Their recorded hours stay.`)) return;
-    try { await C.deleteProfile(u.id); route(); toast("Removed"); } catch (err) { toast(err.message); }
-    return;
   }
   if (act === "toggleUser") {
     const u = usersOf()[b.dataset.uid]; if (!u) return;
