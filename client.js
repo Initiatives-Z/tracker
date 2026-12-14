@@ -112,7 +112,7 @@ export async function load() {
   PROFILE = (mine && mine[0]) || null;
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
 
-  const [cfgRows, asg, ent, profs, meets, tens, adds, steps, extraTasks, taskCat, hid] = await Promise.all([
+  const [cfgRows, asg, ent, profs, meets, tens, adds, steps, extraTasks, taskCat, mapRows, hid] = await Promise.all([
     sel("config", "select=v&k=eq.cfg"),
     sel("assignments", "select=*"),
     sel("entries", `select=*&entry_date=gte.${entriesFrom()}`),
@@ -124,6 +124,7 @@ export async function load() {
     sel("assignment_steps", "select=*"),
     sel("assignment_tasks", "select=*&order=assignment_id,ord"),
     sel("task_catalogue", "select=*&active=is.true&order=kind,ord"),
+    sel("task_mapping", "select=*"),
     sel("allocation_hidden", "select=*")
   ]);
   const engagements = {};
@@ -153,8 +154,10 @@ export async function load() {
   for (const p of profs) users[p.id] = p;
   const hidden = {};
   for (const x of hid) (hidden[`${x.person}|${String(x.day).slice(0, 10)}`] ??= []).push(x.row_key);
+  const mapping = {};
+  for (const m of (mapRows || [])) mapping[m.task_name] = m.alloc_task;
   cache = { cfg: (cfgRows[0] && cfgRows[0].v) || null, engagements, entries, users,
-            tasks: taskCat || [], hidden };
+            tasks: taskCat || [], mapping, mapRows: mapRows || [], hidden };
   return cache;
 }
 
@@ -297,6 +300,16 @@ export const tenantShot = async id => {
 
 /* ---------- the task list behind the Allocation dropdowns ---------- */
 export const taskList = () => (cache && cache.tasks) || [];
+export const mapping = () => (cache && cache.mapping) || {};
+export const mappingRows = () => (cache && cache.mapRows) || [];
+export const saveMapping = (name, allocTask) => work(async () => {
+  await go(`${REST}/task_mapping`, { method: "POST",
+    headers: head({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+    body: JSON.stringify([{ task_name: name, alloc_task: allocTask }]) });
+  cache.mapping[name] = allocTask;
+  const row = cache.mapRows.find(x => x.task_name === name);
+  if (row) row.alloc_task = allocTask; else cache.mapRows.push({ task_name: name, alloc_task: allocTask });
+});
 export const saveTaskRow = (id, patch) => rowUpdate("task_catalogue", id, patch);
 export const addTaskRow  = row => rowInsert("task_catalogue", row);
 export const dropTaskRow = id => rowDelete("task_catalogue", id);
