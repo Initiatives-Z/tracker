@@ -10,8 +10,6 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const S = { profile: null, started: false };
 
-export const DEFAULT_INTERNAL = ["Team meeting", "Training", "Self learning", "People development plan",
-  "Hardware or IT issue", "Recruitment", "Internal project", "Admin", "Leave"];
 let cfgT = null, acT = null;
 function pushCfg() {
   clearTimeout(cfgT); setSync("Saving…");
@@ -20,7 +18,7 @@ function pushCfg() {
     catch (e) { setSync("Not saved"); toast(e.message); }
   }, 700);
 }
-const cfg = () => (C.db() && C.db().cfg) || { team: [], resIds: {}, internalTasks: DEFAULT_INTERNAL.slice(), bllStart: M.monday(M.today()), bllWeeks: 34 };
+const cfg = () => (C.db() && C.db().cfg) || { team: [], resIds: {}, bllStart: M.monday(M.today()), bllWeeks: 34 };
 const engs = () => (C.db() && C.db().engagements) || {};
 const ents = () => (C.db() && C.db().entries) || {};
 const usersOf = () => (C.db() && C.db().users) || {};
@@ -575,46 +573,42 @@ function vTeam() {
 /* ===================== 3 · Allocation ===================== */
 const hiddenFor = (person, d) => ((C.db() || {}).hidden || {})[person + "|" + d] || [];
 
+/* Rows for one person on one day.  Only three things appear:
+   what is already logged, what the packages put on that exact date, and
+   anything the person added. Nothing else — the lists live in the pickers. */
 function allocLines(person, d) {
-  const cat = CAT(), out = [];
-  allEngs(person).forEach(a => {
-    const kind = kindOf(a);
-    const steps = M.catSteps(a, cat, M.today()).filter(s => s.inAllocation);
-    const near = steps.filter(s => !s.done || s.due === d);
+  const cat = CAT(), out = [], seen = new Set();
+  const push = o => { const k = o.aid + "|" + o.sid; if (!seen.has(k)) { seen.add(k); out.push(o); } };
 
-    // tasks from the package
-    if (near.length) {
-      near.forEach(s => out.push({ aid: a.id, client: a.client, sid: s.id,
-        task: s.title, est: s.est, kind, group: allocFor(s.title, kind) }));
-    } else if (kind === "Internal" || !steps.length) {
-      // nothing scheduled behind it, so offer that work type's task list
-      taskNames(kind).forEach(t => out.push({ aid: a.id, client: a.client,
-        sid: kind.toLowerCase().slice(0, 3) + "-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40),
-        task: t, est: 0, kind, group: t }));
-    }
-
-    // tasks someone added to the assignment by hand
-    (a.extraTasks || []).filter(x => x.in_allocation !== false).forEach(x =>
-      out.push({ aid: a.id, client: a.client, sid: "ex-" + x.id, task: x.name,
-        est: +x.hours || 0, kind, added: true, group: allocFor(x.name, kind) }));
+  // 1 · already logged today
+  M.rows(ents(), { person, from: d, to: d }).forEach(e => {
+    const a = engs()[e.aid] || {};
+    push({ aid: e.aid, client: a.client || e.aid, sid: e.stepId, task: e.task || "",
+      allocTask: e.allocTask || allocFor(e.task || "", kindOf(a)), est: 0,
+      kind: kindOf(a), logged: true });
   });
 
-  const legacy = engs()["INTERNAL"];
-  if (legacy && !legacy.deleted && !out.some(x => x.aid === "INTERNAL"))
-    taskNames("Internal").forEach(t => out.push({ aid: "INTERNAL", client: legacy.client || "Internal",
-      sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40), task: t, est: 0,
-      kind: "Internal", group: t }));
-
-  // anything already logged that day but not in any list above
-  M.rows(ents(), { person, from: d, to: d }).forEach(e => {
-    if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
-      out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId,
-        task: e.task || "Other", est: 0, kind: kindOf(engs()[e.aid] || {}),
-        group: allocFor(e.task || "Other", kindOf(engs()[e.aid] || {})) });
+  // 2 · package tasks that fall on this exact day
+  allEngs(person).forEach(a => {
+    const kind = kindOf(a);
+    M.catSteps(a, cat, d).filter(s => s.inAllocation && s.due === d && !s.done).forEach(s =>
+      push({ aid: a.id, client: a.client, sid: s.id, task: s.title,
+        allocTask: allocFor(s.title, kind), est: s.est, kind, due: true }));
+    (a.extraTasks || []).filter(x => x.in_allocation !== false && x.due_date === d).forEach(x =>
+      push({ aid: a.id, client: a.client, sid: "ex-" + x.id, task: x.name,
+        allocTask: allocFor(x.name, kind), est: +x.hours || 0, kind, due: true, added: true }));
   });
 
   const hid = hiddenFor(person, d);
   return out.filter(x => !hid.includes(x.aid + "|" + x.sid));
+}
+
+/* What the previous working day looked like, offered as a starting point. */
+function prevDayLines(person, d) {
+  let p = M.addDays(d, -1), guard = 0;
+  while (M.isWeekend && M.isWeekend(p) && guard++ < 7) p = M.addDays(p, -1);
+  const rows = M.rows(ents(), { person, from: p, to: p });
+  return { day: p, rows };
 }
 
 function vAlloc() {
@@ -623,48 +617,39 @@ function vAlloc() {
   const people = all ? (cfg().team || []) : [isAdmin() ? (U.person === "__all" ? (cfg().team || [])[0] : U.person) : myName()];
   const days = M.workdays(U.from, U.to).slice(0, 14);
 
+  const assignOpts = (person, cur) => allEngs(person).map(a =>
+    `<option value="${esc(a.id)}"${a.id === cur ? " selected" : ""}>${esc(a.client)}</option>`).join("");
+
   const dayFor = (d, person) => {
     const ed = canEdit(person), dis = ed ? "" : " disabled";
     const lines = allocLines(person, d);
     const r = M.rows(ents(), { person, from: d, to: d });
     const est = M.sum(r, "est"), act = M.sum(r, "act");
-
-    // group by assignment, then by the allocation task each row rolls up into
-    const byAsg = new Map();
-    lines.forEach(L => {
-      if (!byAsg.has(L.aid)) byAsg.set(L.aid, { client: L.client, kind: L.kind, groups: new Map() });
-      const g = byAsg.get(L.aid).groups;
-      const key = L.group || "Project Management";
-      if (!g.has(key)) g.set(key, []);
-      g.get(key).push(L);
-    });
+    const prev = prevDayLines(person, d);
+    const carried = prev.rows.filter(x => !lines.some(L => L.aid === x.aid && L.sid === x.stepId));
 
     const rowFor = L => {
       const key = M.entryKey(d, person, L.aid, L.sid);
       const e = ents()[key] || {};
       const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
-      const used = !!(e.est || e.act || (e.comment || "").trim());
-      return `<tr${used ? "" : ' class="suggested"'}>
-        <td class="taskcell"><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%"${dis}>
-          ${taskOptions(L.kind, e.task || L.task)}</select>
-          ${L.added && !used ? `<span class="addedtag">added to the assignment</span>` : ""}</td>
+      const allocNow = e.allocTask || L.allocTask || "";
+      const names = taskNames(L.kind);
+      const allocNames = taskNames(L.kind === "Internal" ? "Internal" : L.kind);
+      return `<tr>
+        <td>${esc(L.client)}</td>
+        <td><select ${at} data-f="allocTask" style="width:100%;min-width:150px"${dis}>
+          ${allocNames.map(n => `<option${n === allocNow ? " selected" : ""}>${esc(n)}</option>`).join("")}
+          ${allocNames.includes(allocNow) || !allocNow ? "" : `<option selected>${esc(allocNow)}</option>`}
+        </select></td>
+        <td><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%;min-width:200px"${dis}>
+          ${names.map(n => `<option${n === (e.task || L.task) ? " selected" : ""}>${esc(n)}</option>`).join("")}
+          ${names.includes(e.task || L.task) ? "" : `<option selected>${esc(e.task || L.task)}</option>`}
+        </select>${L.due ? `<span class="duetag">due today</span>` : ""}${L.added ? `<span class="addedtag">added</span>` : ""}</td>
         <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
         <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
-        <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
-        <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
+        <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%;min-width:170px"${dis}></td>
+        <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row">✕</button>` : ""}</td></tr>`;
     };
-
-    const blocks = [...byAsg.entries()].map(([aid, A]) => {
-      const groupRows = [...A.groups.entries()].map(([g, items]) => {
-        const gEst = items.reduce((n, L) => n + (+(ents()[M.entryKey(d, person, L.aid, L.sid)] || {}).est || 0), 0);
-        const gAct = items.reduce((n, L) => n + (+(ents()[M.entryKey(d, person, L.aid, L.sid)] || {}).act || 0), 0);
-        return `<tr class="grouprow"><td>${esc(g)}</td>
-          <td class="n num">${gEst ? M.h(gEst) : ""}</td>
-          <td class="n num">${gAct ? M.h(gAct) : ""}</td><td></td><td></td></tr>
-          ${items.map(rowFor).join("")}`;
-      }).join("");
-      return `<tr class="asgrow"><td colspan="5">${esc(A.client)}${A.kind ? ` · ${esc(A.kind)}` : ""}</td></tr>${groupRows}`;
-    }).join("");
 
     return `<div class="card flush" style="margin-bottom:16px;border-left:6px solid var(--green-100)">
       <div class="phase-head" style="background:var(--green-100)">
@@ -672,15 +657,26 @@ function vAlloc() {
         <span>Estimated <span class="pill ${Math.abs(est - 8) < .01 ? "ok" : "bad"}" data-tot="${d}|${esc(person)}|est">${M.h(est) || 0} h</span>
           &nbsp;Actual <span class="pill warn" data-tot="${d}|${esc(person)}|act">${M.h(act) || 0} h</span>
           ${ed ? `<button class="btn sm" data-act="copyEA" data-d="${d}" data-p="${esc(person)}" style="margin-left:8px">Actual = Estimate</button>` : ""}</span></div>
+
       <div class="scroll" style="border:0;border-radius:0"><table class="alloc"><thead><tr>
-        <th style="min-width:280px">Allocation task &nbsp;/&nbsp; package task</th>
-        <th class="n">Estimated</th><th class="n">Actual</th><th style="min-width:180px">Comments</th><th></th>
-      </tr></thead><tbody>${blocks || `<tr><td colspan="5" class="muted">Nothing to log. Create an assignment, or add one of type Internal.</td></tr>`}
+        <th style="min-width:130px">Assignment</th><th style="min-width:150px">Allocation task</th>
+        <th style="min-width:210px">Task</th><th class="n">Estimated</th><th class="n">Actual</th>
+        <th style="min-width:170px">Comments</th><th></th></tr></thead>
+        <tbody>${lines.map(rowFor).join("") ||
+          `<tr><td colspan="7" class="muted">Nothing on this day yet. Add a row below, or bring yesterday's across.</td></tr>`}
       </tbody></table></div>
-      ${ed ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn sm" data-act="addAllocTask" data-d="${d}" data-p="${esc(person)}">+ Add a task to this day</button>
-        ${hiddenFor(person, d).length ? `<button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Show ${hiddenFor(person, d).length} removed row(s)</button>` : ""}
-      </p>` : ""}
+
+      ${ed ? `<div style="padding:11px 14px;border-top:1px solid var(--line);display:flex;gap:16px;flex-wrap:wrap;align-items:flex-end">
+        <label class="f" style="margin:0">Assignment<select data-add="asg" data-d="${d}" data-p="${esc(person)}" style="min-width:150px">${assignOpts(person)}</select></label>
+        <label class="f" style="margin:0">Allocation task<select data-add="alloc" data-d="${d}" data-p="${esc(person)}" style="min-width:160px">
+          ${[...new Set(["BFS", "BES", "Internal"].flatMap(taskNames))].map(n => `<option>${esc(n)}</option>`).join("")}</select></label>
+        <label class="f" style="margin:0">Task<select data-add="task" data-d="${d}" data-p="${esc(person)}" style="min-width:200px">
+          ${[...new Set(["BFS", "BES", "Internal"].flatMap(taskNames))].map(n => `<option>${esc(n)}</option>`).join("")}</select></label>
+        <button class="btn pri" data-act="addRow" data-d="${d}" data-p="${esc(person)}">+ Add row</button>
+        ${carried.length ? `<button class="btn" data-act="carryOver" data-d="${d}" data-p="${esc(person)}">
+          Bring ${carried.length} row${carried.length === 1 ? "" : "s"} from ${esc(M.fd(prev.day))}</button>` : ""}
+        ${hiddenFor(person, d).length ? `<button class="btn sm" data-act="rowShowAll" data-d="${d}" data-p="${esc(person)}">Restore ${hiddenFor(person, d).length} removed</button>` : ""}
+      </div>` : ""}
     </div>`;
   };
 
@@ -945,14 +941,14 @@ function vSetup() {
   </div>
   <h2>Internal activities</h2>
   <div class="card">
-    <p class="muted" style="margin:0 0 10px">Where out-of-project hours go — meetings, training, self learning, hardware issues,
-      development plans and so on. These are non-billable and show as a separate slice in Team Metrics.</p>
-    ${engs()["INTERNAL"] ? pill("ok", "Internal time is set up")
-      : `<button class="btn go" data-act="mkInternal">Turn on internal time</button>`}
-    ${engs()["INTERNAL"] ? `
-    <p class="note" style="margin-top:12px">Internal activities, and the BFS and BES task lists, are now edited on the
-      <b>Tasks</b> tab. There are ${taskNames("Internal").length} internal activities,
-      ${taskNames("BFS").length} BFS tasks and ${taskNames("BES").length} BES tasks.</p>` : ""}
+    <p class="muted" style="margin:0 0 10px">Out-of-project hours — meetings, training, self learning, hardware issues,
+      development plans and so on. Non-billable, and shown as a separate slice in Team Metrics.</p>
+    ${INTERNAL() ? pill("ok", "An Internal assignment exists")
+      : pill("warn", "No Internal assignment yet")}
+    <p class="note" style="margin-top:12px">Internal is a work type now. Create an Internal assignment from
+      <b>+ New assignment</b>, and edit its activities on the <b>Tasks</b> tab.
+      There are ${taskNames("Internal").length} internal activities,
+      ${taskNames("BFS").length} BFS tasks and ${taskNames("BES").length} BES tasks.</p>
   </div>
   <h2>BLL weeks</h2>
   <div class="controls">
@@ -964,7 +960,7 @@ function vSetup() {
     ${(CAT().packages || []).map(p => { const t = { weeks: p.weeks };
       const phs = (CAT().phases || []).filter(x => x.package_id === p.id);
       const tks = (CAT().tasks || []).filter(x => x.package_id === p.id);
-      return `<tr><td>${esc(p.name)}</td><td>${esc(p.kind)}</td><td class="n num">${p.weeks || "open"}</td>
+      return `<tr><td>${esc(p.name)}</td><td>${esc(p.category || p.kind)}</td><td class="n num">${p.weeks || "open"}</td>
         <td class="n num">${tks.length}</td>
         <td class="muted">${phs.map(x => esc(x.name)).join(" → ")}</td></tr>`; }).join("")}
   </tbody></table></div>
@@ -994,6 +990,7 @@ function taskOptions(kind, current) {
   return names.map(n => `<option${n === cur ? " selected" : ""}>${esc(n)}</option>`).join("")
     + (has || !cur ? "" : `<option selected>${esc(cur)}</option>`);
 }
+const CSS_ESC = s => String(s).replace(/"/g, '\\"');
 const pkgName = id => { const p = (CAT().packages || []).find(x => x.id === id); return p ? p.name : (id || "No package"); };
 let pkSel = "", pkTab = "phases", pkCat = "BFS";
 
@@ -1492,20 +1489,22 @@ $("nav").addEventListener("click", e => { const v = e.target.closest("[data-nav]
 /* One place for an allocation cell, whether it is typed or chosen from a list. */
 function handleEntry(t, d) {
   let v = t.value;
-  if (d.f !== "comment" && d.f !== "task") {
+  const NUMERIC = new Set(["est", "act"]);          // only these are numbers
+  if (NUMERIC.has(d.f)) {
     v = v.replace(",", ".");
     if ((v !== "" && isNaN(+v)) || +v < 0 || +v > 24) { t.style.outline = "2px solid var(--bad)"; return; }
     t.style.outline = ""; v = v === "" ? null : +v;
   }
   const cur = ents()[d.e] || { date: d.d, person: d.p, aid: d.aid, stepId: d.sid,
-    task: "", est: null, act: null, comment: "" };
+    task: "", allocTask: "", est: null, act: null, comment: "" };
   const nx = { ...cur, [d.f]: v };
-  const tr = t.closest("tr"), nameBox = tr && tr.querySelector('[data-f="task"]');
-  if (nameBox) {
-    nx.task = nameBox.value;
-    // a name the person actually changed is worth keeping on its own
-    nx.renamed = nameBox.value.trim() !== (nameBox.dataset.base || "").trim();
-  }
+  const tr = t.closest("tr");
+  const nameBox = tr && tr.querySelector('[data-f="task"]');
+  const allocBox = tr && tr.querySelector('[data-f="allocTask"]');
+  if (nameBox) nx.task = nameBox.value;
+  if (allocBox) nx.allocTask = allocBox.value;
+  // a row someone has deliberately touched stays, even before hours go in
+  nx.keep = true;
   C.queueEntry(nx);
   updTotals(d.d, d.p);
 }
@@ -1532,7 +1531,6 @@ $("app").addEventListener("input", e => {
     if (c.resIds && c.resIds[old] !== undefined && nw !== old) { c.resIds[nw] = c.resIds[old]; delete c.resIds[old]; }
     pushCfg(); return; }
   if (d.rid !== undefined) { const c = cfg(); (c.resIds ??= {})[d.rid] = t.value.trim(); pushCfg(); return; }
-  if (d.itask !== undefined) { const c = cfg(); (c.internalTasks ??= [])[+d.itask] = t.value; pushCfg(); return; }
   if (d.ac !== undefined) {
     const a = engs()[d.id]; if (!a) return;
     (a.access ??= {})[d.ac] = t.value;
@@ -1678,6 +1676,33 @@ $("app").addEventListener("click", async e => {
     C.queueEntry({ date: d, person, aid: "INTERNAL", stepId: sid, task: picked.trim(),
       est: null, act: null, comment: "", renamed: true });
     await C.flush();
+    return route();
+  }
+  if (act === "addRow") {
+    const d = b.dataset.d, person = b.dataset.p;
+    const pick = w => { const el = document.querySelector(`[data-add="${w}"][data-d="${d}"][data-p="${CSS_ESC(person)}"]`); return el ? el.value : ""; };
+    const wrap = b.closest("div");
+    const asg = wrap.querySelector('[data-add="asg"]');
+    const alloc = wrap.querySelector('[data-add="alloc"]');
+    const task = wrap.querySelector('[data-add="task"]');
+    if (!asg || !task) return;
+    const sid = "r-" + task.value.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 36) + "-" + String(Date.now()).slice(-4);
+    C.queueEntry({ date: d, person, aid: asg.value, stepId: sid, task: task.value,
+      allocTask: alloc ? alloc.value : "", est: null, act: null, comment: "", keep: true });
+    await C.flush();
+    return route();
+  }
+  if (act === "carryOver") {
+    const d = b.dataset.d, person = b.dataset.p;
+    const prev = prevDayLines(person, d);
+    const here = allocLines(person, d);
+    const todo = prev.rows.filter(x => !here.some(L => L.aid === x.aid && L.sid === x.stepId));
+    if (!todo.length) { toast("Nothing left to bring across"); return; }
+    todo.forEach(x => C.queueEntry({ date: d, person, aid: x.aid, stepId: x.stepId,
+      task: x.task, allocTask: x.allocTask || "", est: null, act: null,
+      comment: "", keep: true }));
+    await C.flush();
+    toast(`Brought ${todo.length} row(s) across from ${M.fd(prev.day)} — hours left blank`);
     return route();
   }
   if (act === "rowHide") {
@@ -1870,19 +1895,6 @@ $("app").addEventListener("click", async e => {
   if (act === "delTeam") { const c = cfg(); const n = c.team[+b.dataset.i];
     if (!confirm(`Remove ${n}? Their recorded hours stay.`)) return;
     c.team.splice(+b.dataset.i, 1); await C.saveConfig(c); return route(); }
-  if (act === "addITask") { const c = cfg(); (c.internalTasks ??= []).push("New activity");
-    await C.saveConfig(c); return route(); }
-  if (act === "delITask") { const c = cfg(); const n = (c.internalTasks || [])[+b.dataset.i];
-    if (!confirm(`Remove "${n}"? Hours already booked to it stay.`)) return;
-    c.internalTasks.splice(+b.dataset.i, 1);
-    await C.saveConfig(c); return route(); }
-  if (act === "mkInternal") {
-    const a2 = { id: "INTERNAL", aid: "INTERNAL", client: "Internal", pkg: "", person: "", billable: false, plannedH: 0, aStart: M.today(), done: {} };
-    const c = cfg();
-    if (!c.internalTasks || !c.internalTasks.length) { c.internalTasks = DEFAULT_INTERNAL.slice(); await C.saveConfig(c); }
-    await C.saveAssignment(a2);
-    toast("Internal time is on — everyone can now book these activities"); return route();
-  }
   if (act === "delAsg") {
     const id = b.dataset.id;
     if (!confirm("Delete this assignment? Recorded hours stay but are no longer grouped under it.")) return;
