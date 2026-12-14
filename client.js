@@ -148,6 +148,7 @@ export async function load() {
     : new Date(v).toISOString().slice(0, 10));
   const entries = {};
   for (const e of ent) entries[e.id] = { date: asDay(e.entry_date), person: e.person, aid: e.aid, stepId: e.step_id,
+    allocTask: e.alloc_task || "", src: e.src || "manual",
     task: e.task, est: e.est === null ? null : +e.est, act: e.act === null ? null : +e.act,
     comment: e.comment, updatedAt: e.updated_at, updatedBy: e.updated_by };
   const users = {};
@@ -205,12 +206,14 @@ export const deleteProfile = id => work(async () => {
 
 const rowOf = e => ({ id: `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`,
   entry_date: e.date, person: e.person, aid: e.aid, step_id: e.stepId || "_",
-  task: String(e.task || ""), est: e.est ?? null, act: e.act ?? null, comment: String(e.comment || "") });
+  task: String(e.task || ""), alloc_task: String(e.allocTask || ""), src: String(e.src || "manual"),
+  est: e.est ?? null, act: e.act ?? null, comment: String(e.comment || "") });
 
 /* Hours are typed quickly, so they are batched for a moment then sent together. */
 export function queueEntry(e) {
   const key = `${e.date}~${e.person}~${e.aid}~${e.stepId || "_"}`;
-  const empty = !(+e.est) && !(+e.act) && !String(e.comment || "").trim() && !e.renamed;
+  const empty = !(+e.est) && !(+e.act) && !String(e.comment || "").trim()
+    && !e.renamed && !e.keep;
   if (empty) delete cache.entries[key]; else cache.entries[key] = { ...e };
   pendingRows.set(key, { e, empty });
   clearTimeout(timer);
