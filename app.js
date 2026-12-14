@@ -478,9 +478,9 @@ function vNew(edit) {
   </fieldset>
 
   <fieldset><legend>Service package</legend><div class="fgrid">
-    <label class="f wide">Package<select id="fPkg">${base.map(x =>
+    <label class="f wide">Package <span class="req">required</span><select id="fPkg" required>${base.map(x =>
       `<option value="${esc(x.id)}"${x.id === sel ? " selected" : ""}>${esc(x.name)} — ${M.h(x.benchling_hours)} h Benchling / ${M.h(x.zifo_hours)} h Zifo · ${x.weeks} weeks</option>`).join("")
-      || `<option value="">No packages — ask an administrator</option>`}</select></label>
+      || `<option value="">No ${esc(kind)} packages yet — an administrator must create one first</option>`}</select></label>
     <label class="f">Benchling hours<input class="n" id="fBench" value="${esc(M.h(a.benchlingH ?? p.benchling_hours) || "")}"></label>
     ${showZifo() ? `<label class="f">Zifo hours<input class="n" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || "")}"></label>`
       : `<input type="hidden" id="fZifo" value="${esc(M.h(a.zifoH ?? p.zifo_hours) || 0)}">`}
@@ -671,6 +671,8 @@ function vAlloc() {
         <label class="f" style="margin:0">Allocation task<select data-add="alloc" data-d="${d}" data-p="${esc(person)}" style="min-width:160px">
           ${[...new Set(["BFS", "BES", "Internal"].flatMap(taskNames))].map(n => `<option>${esc(n)}</option>`).join("")}</select></label>
         <label class="f" style="margin:0">Task<select data-add="task" data-d="${d}" data-p="${esc(person)}" style="min-width:200px">
+          ${allEngs(person).flatMap(a => (a.extraTasks || []).filter(x => x.in_allocation !== false))
+            .map(x => `<option>${esc(x.name)}</option>`).join("")}
           ${[...new Set(["BFS", "BES", "Internal"].flatMap(taskNames))].map(n => `<option>${esc(n)}</option>`).join("")}</select></label>
         <button class="btn pri" data-act="addRow" data-d="${d}" data-p="${esc(person)}">+ Add row</button>
         ${carried.length ? `<button class="btn" data-act="carryOver" data-d="${d}" data-p="${esc(person)}">
@@ -960,7 +962,7 @@ function vSetup() {
     ${(CAT().packages || []).map(p => { const t = { weeks: p.weeks };
       const phs = (CAT().phases || []).filter(x => x.package_id === p.id);
       const tks = (CAT().tasks || []).filter(x => x.package_id === p.id);
-      return `<tr><td>${esc(p.name)}</td><td>${esc(p.category || p.kind)}</td><td class="n num">${p.weeks || "open"}</td>
+      return `<tr><td>${esc(p.name)}</td><td>${esc(p.category || "BFS")}</td><td class="n num">${p.weeks || "open"}</td>
         <td class="n num">${tks.length}</td>
         <td class="muted">${phs.map(x => esc(x.name)).join(" → ")}</td></tr>`; }).join("")}
   </tbody></table></div>
@@ -1625,6 +1627,9 @@ $("app").addEventListener("submit", async e => {
     addons: (existing || {}).addons || []
   };
   if (!a.client || !a.aStart) { toast("Client name and assignment start date are required"); return; }
+  if (!a.packageId) {
+    toast(`Pick a service package. If the list is empty, an administrator needs to create a ${kind} package first.`);
+    return; }
   if (needsMilestones(kind) && (!a.kickoff || !a.goLive)) {
     toast("BFS assignments need both the kickoff and go-live dates"); return; }
   try {
@@ -1724,8 +1729,9 @@ $("app").addEventListener("click", async e => {
     if (!name) return;
     try { await C.addExtraTask({ assignment_id: a.id, name, phase_name: "Added later",
       hours: 0, billable: kindOf(a) !== "Internal", in_allocation: true,
+      due_date: M.today(),                       // so it shows in Allocation straight away
       ord: (a.extraTasks || []).length + 1, created_by: S.profile.name });
-      route(); toast("Added — it will show in Allocation under " + a.client); }
+      route(); toast(`Added — it is on today's Allocation under ${a.client}. Change the date to move it.`); }
     catch (e) { toast(e.message); }
     return;
   }
@@ -1855,7 +1861,7 @@ $("app").addEventListener("click", async e => {
   if (act === "pkAdd") {
     const id = (prompt("Short ID for the new package, e.g. BFS-16-20") || "").trim().toUpperCase();
     if (!id) return;
-    try { const r = await C.addPackage({ id, name: `New ${pkCat} package`, kind: pkCat === "Add-on" ? "BFS" : pkCat,
+    try { const r = await C.addPackage({ id, name: `New ${pkCat} package`,
             category: pkCat, is_addon: pkCat === "Add-on", weeks: 13,
             benchling_hours: 0, zifo_hours: 0, max_hours_per_week: 4, ord: 99 });
       C.catalogue().packages.push(r); pkSel = id; pkTab = "details"; route(); toast("Package created"); }
@@ -1867,7 +1873,7 @@ $("app").addEventListener("click", async e => {
     const id = (prompt("ID for the copy", pkSel + "-COPY") || "").trim().toUpperCase();
     if (!id || !src) return;
     try {
-      const { id: _drop, ...rest } = src;
+      const { id: _drop, kind: _kind, ...rest } = src;
       const r = await C.addPackage({ ...rest, id, name: src.name + " (copy)" });
       cat.packages.push(r);
       for (const ph of cat.phases.filter(x => x.package_id === pkSel)) {
