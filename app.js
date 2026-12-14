@@ -116,6 +116,7 @@ const TABS = [
   ["reports","Reports",      "admin"],
   ["pkgs",   "Work types",   "admin"],
   ["tasks",  "Tasks",        "admin"],
+  ["map",    "Mapping",      "admin"],
   ["setup",  "Setup",        "admin"],
   ["users",  "Users",        "admin"]
 ];
@@ -149,7 +150,7 @@ function routeInner() {                     // explicit action: always redraw
   if (view !== "a" && view !== "new" && !tabs().some(t => t[0] === view)) view = "dash";
   const active = (view === "a" || view === "new") ? "dash" : view;
   $("nav").innerHTML = tabs().map(([k, l]) => `<button data-nav="${k}" class="${k === active ? "on" : ""}">${l}</button>`).join("");
-  const fn = { dash: vDash, cal: vCal, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs, tasks: vTasks,
+  const fn = { dash: vDash, cal: vCal, team: vTeam, alloc: vAlloc, bll: vBll, sf: vSf, prima: vPrima, pkgs: vPkgs, tasks: vTasks, map: vMap,
                reports: vReports, setup: vSetup, users: vUsers, a: () => vAssignment(id), new: vNew }[view];
   $("app").innerHTML = fn ? fn() : vDash();
   window.scrollTo(0, 0);
@@ -584,30 +585,32 @@ function allocLines(person, d) {
     // tasks from the package
     if (near.length) {
       near.forEach(s => out.push({ aid: a.id, client: a.client, sid: s.id,
-        task: s.title, est: s.est, kind }));
+        task: s.title, est: s.est, kind, group: allocFor(s.title, kind) }));
     } else if (kind === "Internal" || !steps.length) {
       // nothing scheduled behind it, so offer that work type's task list
       taskNames(kind).forEach(t => out.push({ aid: a.id, client: a.client,
         sid: kind.toLowerCase().slice(0, 3) + "-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40),
-        task: t, est: 0, kind }));
+        task: t, est: 0, kind, group: t }));
     }
 
     // tasks someone added to the assignment by hand
     (a.extraTasks || []).filter(x => x.in_allocation !== false).forEach(x =>
       out.push({ aid: a.id, client: a.client, sid: "ex-" + x.id, task: x.name,
-        est: +x.hours || 0, kind, added: true }));
+        est: +x.hours || 0, kind, added: true, group: allocFor(x.name, kind) }));
   });
 
   const legacy = engs()["INTERNAL"];
   if (legacy && !legacy.deleted && !out.some(x => x.aid === "INTERNAL"))
     taskNames("Internal").forEach(t => out.push({ aid: "INTERNAL", client: legacy.client || "Internal",
-      sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40), task: t, est: 0, kind: "Internal" }));
+      sid: "i-" + t.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40), task: t, est: 0,
+      kind: "Internal", group: t }));
 
   // anything already logged that day but not in any list above
   M.rows(ents(), { person, from: d, to: d }).forEach(e => {
     if (!out.some(x => x.aid === e.aid && x.sid === e.stepId))
       out.push({ aid: e.aid, client: (engs()[e.aid] || {}).client || e.aid, sid: e.stepId,
-        task: e.task || "Other", est: 0, kind: kindOf(engs()[e.aid] || {}) });
+        task: e.task || "Other", est: 0, kind: kindOf(engs()[e.aid] || {}),
+        group: allocFor(e.task || "Other", kindOf(engs()[e.aid] || {})) });
   });
 
   const hid = hiddenFor(person, d);
@@ -625,32 +628,54 @@ function vAlloc() {
     const lines = allocLines(person, d);
     const r = M.rows(ents(), { person, from: d, to: d });
     const est = M.sum(r, "est"), act = M.sum(r, "act");
-    let last = "";
+
+    // group by assignment, then by the allocation task each row rolls up into
+    const byAsg = new Map();
+    lines.forEach(L => {
+      if (!byAsg.has(L.aid)) byAsg.set(L.aid, { client: L.client, kind: L.kind, groups: new Map() });
+      const g = byAsg.get(L.aid).groups;
+      const key = L.group || "Project Management";
+      if (!g.has(key)) g.set(key, []);
+      g.get(key).push(L);
+    });
+
+    const rowFor = L => {
+      const key = M.entryKey(d, person, L.aid, L.sid);
+      const e = ents()[key] || {};
+      const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
+      const used = !!(e.est || e.act || (e.comment || "").trim());
+      return `<tr${used ? "" : ' class="suggested"'}>
+        <td class="taskcell"><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%"${dis}>
+          ${taskOptions(L.kind, e.task || L.task)}</select>
+          ${L.added && !used ? `<span class="addedtag">added to the assignment</span>` : ""}</td>
+        <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
+        <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
+        <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
+        <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
+    };
+
+    const blocks = [...byAsg.entries()].map(([aid, A]) => {
+      const groupRows = [...A.groups.entries()].map(([g, items]) => {
+        const gEst = items.reduce((n, L) => n + (+(ents()[M.entryKey(d, person, L.aid, L.sid)] || {}).est || 0), 0);
+        const gAct = items.reduce((n, L) => n + (+(ents()[M.entryKey(d, person, L.aid, L.sid)] || {}).act || 0), 0);
+        return `<tr class="grouprow"><td>${esc(g)}</td>
+          <td class="n num">${gEst ? M.h(gEst) : ""}</td>
+          <td class="n num">${gAct ? M.h(gAct) : ""}</td><td></td><td></td></tr>
+          ${items.map(rowFor).join("")}`;
+      }).join("");
+      return `<tr class="asgrow"><td colspan="5">${esc(A.client)}${A.kind ? ` · ${esc(A.kind)}` : ""}</td></tr>${groupRows}`;
+    }).join("");
+
     return `<div class="card flush" style="margin-bottom:16px;border-left:6px solid var(--green-100)">
       <div class="phase-head" style="background:var(--green-100)">
         <h3>${esc(person)} · ${esc(M.fdl(d))}</h3>
         <span>Estimated <span class="pill ${Math.abs(est - 8) < .01 ? "ok" : "bad"}" data-tot="${d}|${esc(person)}|est">${M.h(est) || 0} h</span>
           &nbsp;Actual <span class="pill warn" data-tot="${d}|${esc(person)}|act">${M.h(act) || 0} h</span>
           ${ed ? `<button class="btn sm" data-act="copyEA" data-d="${d}" data-p="${esc(person)}" style="margin-left:8px">Actual = Estimate</button>` : ""}</span></div>
-      <div class="scroll" style="border:0;border-radius:0"><table><thead><tr>
-        <th style="min-width:140px">Assignment</th><th style="min-width:210px">Task</th>
+      <div class="scroll" style="border:0;border-radius:0"><table class="alloc"><thead><tr>
+        <th style="min-width:280px">Allocation task &nbsp;/&nbsp; package task</th>
         <th class="n">Estimated</th><th class="n">Actual</th><th style="min-width:180px">Comments</th><th></th>
-      </tr></thead><tbody>${lines.map(L => {
-        const key = M.entryKey(d, person, L.aid, L.sid);
-        const e = ents()[key] || {};
-        const at = `data-e="${esc(key)}" data-d="${d}" data-p="${esc(person)}" data-aid="${esc(L.aid)}" data-sid="${esc(L.sid)}"`;
-        const first = L.client !== last; last = L.client;
-        const used = !!(e.est || e.act || (e.comment || "").trim());
-        const faded = !used ? ' class="suggested"' : "";
-        return `<tr${faded}><td style="font-weight:${first ? 650 : 400}">${first ? esc(L.client) : ""}</td>
-          <td><select ${at} data-f="task" data-base="${esc(L.task)}" style="width:100%"${dis}>
-            ${taskOptions(L.kind, e.task || L.task)}</select>
-            ${L.added && !used ? `<span class="addedtag">added to the assignment</span>` : ""}</td>
-          <td class="n"><input class="n" inputmode="decimal" ${at} data-f="est" value="${M.h(e.est)}" style="width:66px;text-align:right"${dis}${!e.est && L.est ? ` placeholder="${M.h(L.est)}"` : ""}></td>
-          <td class="n"><input class="n" inputmode="decimal" ${at} data-f="act" value="${M.h(e.act)}" style="width:66px;text-align:right"${dis}></td>
-          <td><input ${at} data-f="comment" value="${esc(e.comment || "")}" style="width:100%"${dis}></td>
-          <td>${ed ? `<button class="btn sm" data-act="rowHide" data-d="${d}" data-p="${esc(person)}" data-row="${esc(L.aid + "|" + L.sid)}" title="Remove this row for today">✕</button>` : ""}</td></tr>`;
-      }).join("") || `<tr><td colspan="6" class="muted">Nothing to log. Create an assignment, or turn on internal time in Setup.</td></tr>`}
+      </tr></thead><tbody>${blocks || `<tr><td colspan="5" class="muted">Nothing to log. Create an assignment, or add one of type Internal.</td></tr>`}
       </tbody></table></div>
       ${ed ? `<p style="padding:10px 14px;margin:0;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn sm" data-act="addAllocTask" data-d="${d}" data-p="${esc(person)}">+ Add a task to this day</button>
@@ -958,6 +983,8 @@ const needsMilestones = kind => kind === "BFS";
 const showZifo = () => isAdmin();
 const TEMPLATES = new Set(["kickoff", "accessRequest"]);
 const hasTemplate = n => TEMPLATES.has(String(n || "").trim());
+const allocFor = (taskName, kind) => (C.mapping && C.mapping()[taskName])
+  || (kind === "Internal" ? taskName : "Project Management");
 const taskNames = kind => ((C.taskList && C.taskList()) || [])
   .filter(t => t.kind === kind).map(t => t.name);
 function taskOptions(kind, current) {
@@ -1162,6 +1189,57 @@ function vTasks() {
   </tbody></table></div>
   <p style="margin:12px 0 0"><button class="btn" data-act="tkrAdd">+ Add ${esc(tkKind)} task</button></p>
   <p class="note">Turning a task off stops it being offered from now on. Hours already logged against it are untouched.</p>`;
+}
+
+
+/* ===================== Mapping (admin) ===================== */
+let mapFilter = "";
+function vMap() {
+  const rows = (C.mappingRows && C.mappingRows()) || [];
+  const allocNames = taskNames("BFS");
+  const counts = {};
+  rows.forEach(r => { counts[r.alloc_task] = (counts[r.alloc_task] || 0) + 1; });
+  const f = mapFilter.toLowerCase();
+  const list = rows.filter(r => !f || r.task_name.toLowerCase().includes(f) || (r.alloc_task || "").toLowerCase().includes(f))
+    .sort((a, b) => a.task_name.localeCompare(b.task_name));
+
+  return `<h1>Task mapping</h1>
+  <p class="lede">Which allocation task each package task rolls up into. Allocation groups its rows by this, so a
+    change here changes how everyone's day is laid out.</p>
+
+  <div class="grid g4">
+    <div class="card stat accent"><b>${rows.length}</b><span>package task names mapped</span></div>
+    <div class="card stat"><b>${Object.keys(counts).length}</b><span>allocation tasks in use</span></div>
+    <div class="card stat ${(counts["Project Management"] || 0) > rows.length / 3 ? "bad" : ""}">
+      <b>${counts["Project Management"] || 0}</b><span>land on Project Management</span></div>
+    <div class="card stat"><b>${Math.max(0, allocNames.length - Object.keys(counts).length)}</b><span>allocation tasks unused</span></div>
+  </div>
+
+  <div class="controls" style="margin-top:16px">
+    <label class="f">Find<input id="cMapFind" value="${esc(mapFilter)}" placeholder="task or category" style="width:220px"></label>
+    <span class="muted" style="align-self:center">${list.length} of ${rows.length} shown</span>
+  </div>
+
+  <div class="scroll"><table><thead><tr>
+    <th style="min-width:320px">Package task</th><th style="min-width:240px">Rolls up into</th></tr></thead><tbody>
+    ${list.map(r => `<tr>
+      <td>${esc(r.task_name)}</td>
+      <td><select data-map="${esc(r.task_name)}" style="width:100%">
+        ${allocNames.map(n => `<option${r.alloc_task === n ? " selected" : ""}>${esc(n)}</option>`).join("")}
+        ${allocNames.includes(r.alloc_task) ? "" : `<option selected>${esc(r.alloc_task)}</option>`}
+      </select></td></tr>`).join("") || `<tr><td colspan="2" class="muted">Nothing matches.</td></tr>`}
+  </tbody></table></div>
+
+  <h2>Where the hours land</h2>
+  <div class="card flush"><div class="bars" style="padding:14px 16px">
+    ${allocNames.map(n => {
+      const c = counts[n] || 0, max = Math.max(...Object.values(counts), 1);
+      return `<div class="row"><span>${esc(n)}</span>
+        <div class="track"><u style="width:${c / max * 100}%;background:${c > rows.length / 3 ? "var(--warn)" : "var(--green)"}"></u></div>
+        <span class="num" style="text-align:right">${c}</span></div>`;
+    }).join("")}
+  </div></div>
+  <p class="note">A category taking more than a third of the names usually means several should be split apart.</p>`;
 }
 
 /* ===================== 9 · Users ===================== */
@@ -1439,6 +1517,12 @@ $("app").addEventListener("input", e => {
   if (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined) {
     catEdit(t, d); return;
   }
+  if (t.id === "cMapFind") {
+    mapFilter = t.value; route();
+    const box = $("cMapFind");
+    if (box) { box.focus(); box.setSelectionRange(mapFilter.length, mapFilter.length); }
+    return;
+  }
   if (d.tkr !== undefined) { taskEdit(+d.tkr, d.f, t.value); return; }
   if (d.xt !== undefined) { childEdit("xtask", +d.xt, d.f, t.value); return; }
   if (d.mr !== undefined) { childEdit("meeting", +d.mr, d.f, t.value); return; }
@@ -1483,6 +1567,11 @@ $("app").addEventListener("change", async e => {
   }
   if (isAdmin() && (d.pkf !== undefined || d.ph !== undefined || d.tk !== undefined || d.mt !== undefined)) {
     await catEdit(t, d, true); return;
+  }
+  if (d.map !== undefined) {
+    try { await C.saveMapping(d.map, t.value); setSync(); route(); }
+    catch (e) { toast(e.message); }
+    return;
   }
   if (d.tkr !== undefined) { await taskEdit(+d.tkr, d.f, t.value, true); return; }
   if (d.xt !== undefined) { await childEdit("xtask", +d.xt, d.f, t.value, true); return; }
