@@ -149,13 +149,16 @@ export async function load() {
     ownerId: a.owner_id, support: a.support || [], packageId: a.package_id,
     meetings: [], tenants: [], addons: [] };
   const asDay0 = v => !v ? "" : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
+  const day0 = v => asDay0(v) || null;
   for (const m of meets) if (engagements[m.assignment_id])
     engagements[m.assignment_id].meetings.push({ ...m, meet_date: asDay0(m.meet_date) || null });
-  for (const t of tens)  if (engagements[t.assignment_id]) engagements[t.assignment_id].tenants.push(t);
+  for (const t of tens)  if (engagements[t.assignment_id])
+    engagements[t.assignment_id].tenants.push({ ...t, end_date: day0(t.end_date) });
   for (const x of adds)  if (engagements[x.assignment_id]) engagements[x.assignment_id].addons.push(x.addon_id);
   for (const a of Object.values(engagements)) { a.done = {}; a.extraTasks = []; }
+  const day = v => !v ? null : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
   for (const x of extraTasks) if (engagements[x.assignment_id])
-    engagements[x.assignment_id].extraTasks.push(x);
+    engagements[x.assignment_id].extraTasks.push({ ...x, due_date: day(x.due_date) });
   for (const st of steps) if (engagements[st.assignment_id])
     engagements[st.assignment_id].done[st.step_id] = { at: st.done_at, by: st.done_by };
   // A date column can arrive as a string or a Date depending on the driver;
@@ -334,10 +337,24 @@ export const addTaskRow  = row => rowInsert("task_catalogue", row);
 export const dropTaskRow = id => rowDelete("task_catalogue", id);
 
 /* ---------- meetings, tenants and add-ons on an assignment ---------- */
+/* A date column can come back as a Date object; everything downstream
+   compares plain YYYY-MM-DD strings. */
+const DATE_FIELDS = ["due_date", "meet_date", "end_date", "entry_date"];
+const normDates = o => {
+  if (!o || typeof o !== "object") return o;
+  const out = { ...o };
+  for (const f of DATE_FIELDS) {
+    if (!(f in out)) continue;
+    const v = out[f];
+    out[f] = !v ? null : (typeof v === "string" ? v.slice(0, 10) : new Date(v).toISOString().slice(0, 10));
+  }
+  return out;
+};
+
 const childAdd = (table, row, key, arr) => work(async () => {
   const r = await go(`${REST}/${table}`, { method: "POST",
     headers: head({ Prefer: "return=representation" }), body: JSON.stringify([row]) });
-  const made = Array.isArray(r) ? r[0] : r;
+  const made = normDates(Array.isArray(r) ? r[0] : r);
   const a = cache.engagements[row.assignment_id];
   if (a) (a[arr] ??= []).push(made);
   return made;
@@ -347,7 +364,7 @@ const childSave = (table, id, patch, arr) => work(async () => {
     headers: head({ Prefer: "return=minimal" }), body: JSON.stringify(patch) });
   for (const a of Object.values(cache.engagements)) {
     const row = (a[arr] || []).find(x => x.id === id);
-    if (row) Object.assign(row, patch);
+    if (row) Object.assign(row, normDates(patch));
   }
 });
 const childDrop = (table, id, arr) => work(async () => {
