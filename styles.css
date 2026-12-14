@@ -209,3 +209,15 @@ tr.suggested select { border-style: dashed; }
   color: var(--blue); background: var(--lime-100); border: 1px solid var(--lime);
   border-radius: 999px; padding: 1px 7px;
 }
+
+/* Allocation grouped by the allocation task a package task rolls up into. */
+table.alloc tr.asgrow td {
+  background: var(--lime-100); font-weight: 700; font-size: 12px;
+  letter-spacing: .04em; text-transform: uppercase; color: var(--blue);
+}
+table.alloc tr.grouprow td {
+  background: var(--green-100); font-weight: 650; color: var(--green-600);
+}
+table.alloc tr.grouprow td:first-child { padding-left: 14px; }
+table.alloc td.taskcell { padding-left: 30px; }
+table.alloc tr.suggested td.taskcell { padding-left: 30px; }
