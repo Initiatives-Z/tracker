@@ -108,8 +108,24 @@ export async function load() {
     cache = { cfg: null, engagements: {}, entries: {}, users: {}, tasks: [], hidden: {} };
     return cache;
   }
-  const mine = await sel("profiles", `select=*&id=eq.${uid}`);
+  let mine = await sel("profiles", `select=*&id=eq.${uid}`);
   PROFILE = (mine && mine[0]) || null;
+
+  // An account can exist in Supabase Auth with no profile behind it — for
+  // instance if an administrator removed the person from Users. Rather than
+  // leaving them unable to sign in or sign up, put them back in the queue.
+  if (!PROFILE) {
+    const u = SESSION.user || {};
+    try {
+      await go(`${REST}/profiles`, { method: "POST",
+        headers: head({ Prefer: "resolution=merge-duplicates,return=minimal" }),
+        body: JSON.stringify([{ id: uid, email: u.email || "",
+          name: (u.user_metadata && u.user_metadata.name) || String(u.email || "").split("@")[0],
+          role: "user", active: false }]) });
+      mine = await sel("profiles", `select=*&id=eq.${uid}`);
+      PROFILE = (mine && mine[0]) || null;
+    } catch (e) { /* the policy may refuse; the pending screen explains it */ }
+  }
   if (!PROFILE || !PROFILE.active) { cache = { cfg: null, engagements: {}, entries: {}, users: {} }; return cache; }
 
   const [cfgRows, asg, ent, profs, meets, tens, adds, steps, extraTasks, taskCat, mapRows, hid] = await Promise.all([
